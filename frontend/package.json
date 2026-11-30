@@ -1,6 +1,6 @@
 {
   "name": "torrus-frontend",
-  "version": "0.2.64",
+  "version": "0.2.65",
   "type": "module",
   "private": true,
   "engines": {
