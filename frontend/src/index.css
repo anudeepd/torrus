@@ -235,8 +235,13 @@
   background: theme(colors.slate.400);
 }
 
+/* xterm sizes this box from the viewport's inline height, which is empty because
+   the viewport is positioned by CSS. Without its own bounds the box collapses and
+   overflow clips the selection away; the screen it overlays is the right bound. */
 .xterm-selection {
-  overflow: hidden;
+  right: 0;
+  bottom: 0;
+  overflow: clip;
 }
 /* Custom password toggle replaces Edge's native reveal control. Firefox's own
    button cannot be styled away; Input defers to it instead (lib/revealButton.ts). */
