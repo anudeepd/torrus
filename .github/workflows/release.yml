@@ -230,8 +230,7 @@ jobs:
             exit 1
           fi
           git commit \
-            -m "chore(release): torrus $RELEASE_VERSION" \
-            -m "Co-authored-by: DeepSeek V4.1 Flash <deepseek-v4.1-flash@deepseek.ai>"
+            -m "chore(release): torrus $RELEASE_VERSION"
           git push origin HEAD:refs/heads/main
           echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
