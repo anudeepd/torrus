@@ -16,6 +16,7 @@ import { useSettingsStore } from '@/store/settingsStore'
 import { useBroadcastStore } from '@/store/broadcastStore'
 import { enableUnicode11 } from '@/lib/terminalUnicode'
 import { forgetStreamPosition, recordStreamPosition, streamPosition } from '@/lib/terminalStream'
+import { clipScrolledOutSelection } from '@/lib/terminalSelection'
 
 interface TerminalPaneProps {
   tabId: string
@@ -103,6 +104,7 @@ interface CachedTerminal {
   fitAddon: FitAddon
   searchAddon: SearchAddon
   container: HTMLDivElement
+  selectionOverlay: { dispose: () => void }
 }
 
 /**
@@ -513,12 +515,13 @@ export default function TerminalPane({ tabId, isActive, focused, socket }: Termi
         })
 
         term.open(termContainer)
+        const selectionOverlay = clipScrolledOutSelection(term, termContainer)
         fitAndEmitResize(term, fitAddon)
 
         termRef.current = term
         fitRef.current = fitAddon
         forgetStreamPosition(tabId)
-        terminalCache.set(tabId, { term, fitAddon, searchAddon, container: termContainer })
+        terminalCache.set(tabId, { term, fitAddon, searchAddon, container: termContainer, selectionOverlay })
 
         const currentTab = useTerminalStore.getState().tabs.find(t => t.id === tabId)
         if (currentTab?.status === 'connected') {
@@ -593,6 +596,7 @@ export default function TerminalPane({ tabId, isActive, focused, socket }: Termi
         if (!tabExists) {
           const cached = terminalCache.get(tabId)
           if (cached) {
+            cached.selectionOverlay.dispose()
             cached.term.dispose()
             terminalCache.delete(tabId)
             forgetStreamPosition(tabId)

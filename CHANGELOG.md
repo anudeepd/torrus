@@ -4,6 +4,10 @@
 
 ### Fixed
 
+- **A highlight strip stayed at the top of a terminal after the selected text scrolled out
+  of view.** The highlight now disappears with its text and returns when scrolled back;
+  the selection itself is kept, so copying after scrolling still works.
+
 - **`vi` could hang after opening a file.** Terminal replies to cursor-position,
   device-attribute and color queries were discarded, so a full-screen editor
   waiting for one never redrew. Torrus now forwards those replies after the
