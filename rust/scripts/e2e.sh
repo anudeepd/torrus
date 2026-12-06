@@ -23,7 +23,11 @@ cleanup() {
   [[ -n "$MOCK_PID" ]] && kill "$MOCK_PID" 2>/dev/null || true
   [[ -n "$TORRUS_PID" ]] && kill "$TORRUS_PID" 2>/dev/null || true
   wait 2>/dev/null || true
-  rm -rf "$WORK"
+  if [[ "${E2E_KEEP_WORK:-}" == "1" ]]; then
+    echo "e2e work dir kept: $WORK" >&2
+  else
+    rm -rf "$WORK"
+  fi
 }
 trap cleanup EXIT
 
@@ -350,6 +354,18 @@ node "$RUST_DIR/scripts/edge-smoke.mjs" "http://127.0.0.1:$WEB_PORT" "$SSH_PORT_
 stop_mock "$SSH_PORT_B"
 
 start_mock "$SSH_PORT_B" "$ROOT"
+node "$RUST_DIR/scripts/edge-smoke.mjs" "http://127.0.0.1:$WEB_PORT" "$SSH_PORT_B" invalid-events
+stop_mock "$SSH_PORT_B"
+
+start_mock_env "$SSH_PORT_B" "$ROOT" TORRUS_MOCK_RMDIR_PERMISSION=1
+node "$RUST_DIR/scripts/edge-smoke.mjs" "http://127.0.0.1:$WEB_PORT" "$SSH_PORT_B" delete-dir
+stop_mock "$SSH_PORT_B"
+
+start_mock_env "$SSH_PORT_B" "$ROOT" TORRUS_MOCK_FAIL_READDIR_PATH=sub
+node "$RUST_DIR/scripts/edge-smoke.mjs" "http://127.0.0.1:$WEB_PORT" "$SSH_PORT_B" delete-dir
+stop_mock "$SSH_PORT_B"
+
+start_mock "$SSH_PORT_B" "$ROOT"
 node "$RUST_DIR/scripts/edge-smoke.mjs" "http://127.0.0.1:$WEB_PORT" "$SSH_PORT_B" bulk
 stop_mock "$SSH_PORT_B"
 
@@ -471,6 +487,10 @@ start_mock_env "$SSH_PORT_A" "$ROOT" TORRUS_MOCK_PROBE_BIG=1
 node "$RUST_DIR/scripts/edge-smoke.mjs" "http://127.0.0.1:$WEB_PORT" "$SSH_PORT_A" probe-big
 stop_mock "$SSH_PORT_A"
 
+start_mock_env "$SSH_PORT_A" "$ROOT" TORRUS_MOCK_SILENT_SHELL=1
+node "$RUST_DIR/scripts/edge-smoke.mjs" "http://127.0.0.1:$WEB_PORT" "$SSH_PORT_A" silent
+stop_mock "$SSH_PORT_A"
+
 TMUX_OFF_PORT=$((WEB_PORT + 68))
 start_alt_torrus "$TMUX_OFF_PORT" TORRUS_TMUX=off
 start_mock "$SSH_PORT_A" "$ROOT"
@@ -522,6 +542,15 @@ ID_CERT_PORT=$((WEB_PORT + 73))
 start_alt_torrus "$ID_CERT_PORT" TORRUS_SSH_AGENT=0 TORRUS_SSH_IDENTITY="$WORK/agent_cert_key"
 TORRUS_MOCK_AUTH_FAIL=1 start_mock "$SSH_PORT_A" "$ROOT"
 node "$RUST_DIR/scripts/edge-smoke.mjs" "http://127.0.0.1:$ID_CERT_PORT" "$SSH_PORT_A" id-cert
+stop_mock "$SSH_PORT_A"
+stop_pid "$ALT_PID"
+
+ssh-keygen -q -t ed25519 -N "" -f "$WORK/bad_cert_key" >/dev/null
+printf 'not a certificate\n' >"$WORK/bad_cert_key-cert.pub"
+BAD_CERT_PORT=$((WEB_PORT + 87))
+start_alt_torrus "$BAD_CERT_PORT" TORRUS_SSH_AGENT=0 TORRUS_SSH_IDENTITY="$WORK/bad_cert_key"
+start_mock "$SSH_PORT_A" "$ROOT"
+node "$RUST_DIR/scripts/edge-smoke.mjs" "http://127.0.0.1:$BAD_CERT_PORT" "$SSH_PORT_A" id-cert-ok
 stop_mock "$SSH_PORT_A"
 stop_pid "$ALT_PID"
 
@@ -621,6 +650,23 @@ echo "auth transport errors ok"
 
 echo "ssh agent certificates ok"
 
+echo "== kex drop =="
+KEX_DROP_PORT=$((WEB_PORT + 88))
+KEX_PROXY_PORT=$((WEB_PORT + 89))
+start_mock "$SSH_PORT_A" "$ROOT"
+node "$RUST_DIR/scripts/kex-drop-proxy.mjs" "$KEX_PROXY_PORT" "$SSH_PORT_A" >"$WORK/kex-proxy.log" 2>&1 &
+KEX_PROXY_PID=$!
+for _ in $(seq 1 50); do
+  nc -z 127.0.0.1 "$KEX_PROXY_PORT" >/dev/null 2>&1 && break
+  sleep 0.1
+done
+start_alt_torrus "$KEX_DROP_PORT" TORRUS_SSH_AGENT=0 TORRUS_SSH_IDENTITY="$WORK/id_ed25519"
+node "$RUST_DIR/scripts/edge-smoke.mjs" "http://127.0.0.1:$KEX_DROP_PORT" "$KEX_PROXY_PORT" kex-drop
+stop_pid "$ALT_PID"
+stop_pid "$KEX_PROXY_PID"
+stop_mock "$SSH_PORT_A"
+echo "kex drop ok"
+
 echo "== tls and browser startup =="
 openssl req -x509 -newkey rsa:2048 -nodes -keyout "$WORK/tls.key" -out "$WORK/tls.crt"   -days 1 -subj "/CN=localhost" >/dev/null 2>&1
 TLS_PORT=$((WEB_PORT + 50))
@@ -703,4 +749,15 @@ start_mock "$SSH_PORT_A" "$ROOT"
 node "$RUST_DIR/scripts/leave-upload.mjs" "http://127.0.0.1:$WEB_PORT" "$SSH_PORT_A"
 stop_torrus
 stop_mock "$SSH_PORT_A"
+
+echo "== CLI guards =="
+if "$RUST_DIR/target/debug/torrus" serve --ldap-config "$WORK/ldap.json" >/dev/null 2>&1; then
+  echo "ldap config was accepted" >&2
+  exit 1
+fi
+if TORRUS_LDAP_CONFIG="$WORK/ldap.json" "$RUST_DIR/target/debug/torrus" serve >/dev/null 2>&1; then
+  echo "ldap env was accepted" >&2
+  exit 1
+fi
+echo "cli guards ok"
 echo "e2e ok"

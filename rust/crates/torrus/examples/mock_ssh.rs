@@ -145,7 +145,9 @@ impl russh::server::Handler for Conn {
     ) -> Result<(), Self::Error> {
         self.shells.insert(channel);
         session.channel_success(channel)?;
-        session.data(channel, b"mock-shell-ready\r\n".to_vec())?;
+        if !fail("TORRUS_MOCK_SILENT_SHELL") {
+            session.data(channel, b"mock-shell-ready\r\n".to_vec())?;
+        }
         if fail("TORRUS_MOCK_EMPTY_DATA") {
             session.data(channel, Vec::new())?;
         }
@@ -626,6 +628,12 @@ impl russh_sftp::server::Handler for SftpSession {
             return Err(StatusCode::Failure);
         }
         let path = self.resolve(&path)?;
+        if let Ok(fragment) = std::env::var("TORRUS_MOCK_FAIL_READDIR_PATH")
+            && !fragment.is_empty()
+            && path.to_string_lossy().contains(&fragment)
+        {
+            return Err(StatusCode::Failure);
+        }
         let mut reader = tokio::fs::read_dir(&path)
             .await
             .map_err(|err| match err.kind() {
@@ -698,6 +706,9 @@ impl russh_sftp::server::Handler for SftpSession {
     async fn rmdir(&mut self, id: u32, path: SftpString) -> Result<Status, Self::Error> {
         if fail("TORRUS_MOCK_FAIL_REMOVE") {
             return Err(StatusCode::Failure);
+        }
+        if fail("TORRUS_MOCK_RMDIR_PERMISSION") {
+            return Err(StatusCode::PermissionDenied);
         }
         let path = self.resolve(&path)?;
         std::fs::remove_dir(&path).map_err(|_| StatusCode::Failure)?;

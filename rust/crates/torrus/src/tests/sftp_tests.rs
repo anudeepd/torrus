@@ -16,11 +16,27 @@ fn account_parsers_skip_empty_comments_and_invalid_ids() {
 }
 
 #[test]
+fn account_cache_is_fresh_only_within_the_window() {
+    assert!(!account_cache_fresh(0, 1_000));
+    assert!(account_cache_fresh(1_000, 1_000));
+    assert!(account_cache_fresh(1_000, 1_059));
+    assert!(!account_cache_fresh(1_000, 1_060));
+}
+
+#[test]
 fn staging_names_are_hidden_and_stable() {
     let name = staging_name("report.txt", "abc123");
     assert_eq!(name, ".report.txt.upload-part-abc123");
     assert!(is_staging_name(&name));
     assert!(!is_staging_name("report.txt"));
+}
+
+#[test]
+fn source_tabs_match_session_and_source() {
+    assert!(source_matches("s", "a", "s", "a"));
+    assert!(!source_matches("s", "b", "s", "a"));
+    assert!(!source_matches("t", "a", "s", "a"));
+    assert!(!source_matches("t", "b", "s", "a"));
 }
 
 #[test]
@@ -53,6 +69,8 @@ fn directory_helpers_cover_edge_cases() {
     assert_eq!(path_ancestors("/a/b/c"), vec!["/a", "/a/b", "/a/b/c"]);
     assert_eq!(path_ancestors_within("/a/b", "/a"), vec!["/a/b"]);
     assert_eq!(path_ancestors_within("/a", "/a"), Vec::<String>::new());
+    assert_eq!(path_ancestors_within("/a/b", "/"), vec!["/a", "/a/b"]);
+    assert_eq!(path_ancestors_within("/a/b", ""), vec!["/a", "/a/b"]);
 }
 
 fn manager() -> (Arc<SftpManager>, tempfile::TempDir) {

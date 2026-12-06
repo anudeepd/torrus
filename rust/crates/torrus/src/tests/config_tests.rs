@@ -43,6 +43,18 @@ fn origin_maps_wildcard_binds_to_loopback() {
 }
 
 #[test]
+fn cli_no_browser_only_disables_an_enabled_browser() {
+    let mut cfg = Config::default();
+    assert!(cfg.open_browser);
+    cfg.apply_cli(None, None, false, None, None, None);
+    assert!(cfg.open_browser);
+    cfg.apply_cli(None, None, true, None, None, None);
+    assert!(!cfg.open_browser);
+    cfg.apply_cli(None, None, false, None, None, None);
+    assert!(!cfg.open_browser);
+}
+
+#[test]
 fn cli_overrides_replace_every_optional_field() {
     let mut cfg = Config::default();
     cfg.apply_cli(

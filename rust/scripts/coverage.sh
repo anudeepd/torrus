@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Print per-line production coverage from the current cargo-llvm-cov profile.
+# Print per-line and per-branch production coverage from the current
+# cargo-llvm-cov profile.
 #
 # Run this after the instrumented test + e2e pass described in README.md.
 # It uses LCOV because `llvm-cov report` counts each function instantiation
-# separately, which reports a lower number than the source lines actually
-# exercised across all binaries.
+# separately, which reports lower numbers than the source lines and branches
+# actually exercised across all binaries.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -15,11 +16,17 @@ cargo llvm-cov report --lcov --ignore-filename-regex 'src/tests/' \
 awk -F'[:,]' '
   /^SF:/ { src = substr($0, 4) }
   /^DA:/ {
-    total++
-    if ($3 + 0 > 0) covered++
-    else { missed++; printf "MISSED %s:%s\n", src, $2 > "/dev/stderr" }
+    lines++
+    if ($3 + 0 > 0) line_hit++
+    else { line_miss++; printf "MISSED LINE %s:%s\n", src, $2 > "/dev/stderr" }
+  }
+  /^BRDA:/ {
+    branches++
+    if ($5 + 0 > 0) branch_hit++
+    else { branch_miss++; printf "MISSED BRANCH %s:%s\n", src, $2 > "/dev/stderr" }
   }
   END {
-    printf "production lines: %d/%d (%.2f%%), missed %d\n", covered, total, (total ? 100 * covered / total : 0), missed
+    printf "production lines: %d/%d (%.2f%%), missed %d\n", line_hit, lines, (lines ? 100 * line_hit / lines : 0), line_miss
+    printf "production branches: %d/%d (%.2f%%), missed %d\n", branch_hit, branches, (branches ? 100 * branch_hit / branches : 0), branch_miss
   }
 ' target/production.lcov

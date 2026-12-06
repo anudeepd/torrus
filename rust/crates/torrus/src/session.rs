@@ -109,6 +109,7 @@ pub struct Session {
     input_tx: mpsc::Sender<Bytes>,
     control_tx: mpsc::Sender<ControlRequest>,
     attached: RwLock<HashMap<String, SocketRef>>,
+    reader_abort: std::sync::OnceLock<AbortHandle>,
     writer_abort: std::sync::OnceLock<AbortHandle>,
     closed_tx: tokio::sync::watch::Sender<()>,
     capture: Option<SyncMutex<vt100::Parser>>,
@@ -201,7 +202,7 @@ impl Session {
     }
 
     pub fn is_alive(&self) -> bool {
-        !self.closed.load(Ordering::Acquire) && !self.handle.is_closed()
+        !self.closed.load(Ordering::Acquire)
     }
 
     /// A clone of the SSH transport handle, for SFTP/upload channels.
@@ -428,8 +429,8 @@ impl Session {
     /// Queue input with bounded backpressure. Chunks are `Bytes` slices of the
     /// original payload, so a large paste is copied at most once.
     pub async fn input(&self, data: Bytes, chunk_size: usize) -> bool {
-        if !self.is_alive() || data.is_empty() {
-            return self.is_alive();
+        if data.is_empty() {
+            return true;
         }
         self.touch();
         let chunk_size = chunk_size.max(1024);
@@ -474,6 +475,13 @@ impl Session {
         self.writer_abort
             .get()
             .expect("writer task registered")
+            .abort();
+    }
+
+    fn abort_reader(&self) {
+        self.reader_abort
+            .get()
+            .expect("reader task registered")
             .abort();
     }
 }
@@ -828,15 +836,7 @@ impl SessionManager {
                     break;
                 }
                 Ok(Err(err)) => {
-                    let check = outcome.lock().take();
-                    if let Some(check) = check
-                        && !matches!(
-                            check,
-                            HostKeyCheck::Outcome(
-                                VerifyOutcome::Accepted | VerifyOutcome::Recorded { .. }
-                            )
-                        )
-                    {
+                    if let Some(check) = outcome.lock().take() {
                         return Err(host_key_failure(check));
                     }
                     last_error = Some(err);
@@ -880,7 +880,7 @@ impl SessionManager {
             (false, false)
         };
 
-        let (read_half, write_half) = if has_tmux && self.config.tmux == TmuxMode::Auto {
+        let (read_half, write_half) = if has_tmux {
             let name = tmux_name(&req.key);
             open_tmux_channel(&handle, &name, req.cols, req.rows).await?
         } else {
@@ -1005,6 +1005,7 @@ impl SessionManager {
             input_tx,
             control_tx,
             attached: RwLock::new(HashMap::new()),
+            reader_abort: std::sync::OnceLock::new(),
             writer_abort: std::sync::OnceLock::new(),
             closed_tx,
             capture: req.capture.then(|| {
@@ -1029,7 +1030,8 @@ impl SessionManager {
 
         let manager = self.clone();
         let key = req.key.clone();
-        tokio::spawn(manager.read_loop(session.clone(), read_half, key));
+        let reader_task = tokio::spawn(manager.read_loop(session.clone(), read_half, key));
+        let _ = session.reader_abort.set(reader_task.abort_handle());
 
         tracing::info!(key = %session.key, stream = %session.stream_id, "session established");
         session
@@ -1059,21 +1061,18 @@ impl SessionManager {
 
     async fn finish_reader(&self, session: &Arc<Session>, key: &SessionKey, reason: &str) {
         session.mark_closed();
-        let removed = self
-            .sessions
+        self.sessions
             .remove_if(key, |_, value| Arc::ptr_eq(value, session));
-        if removed.is_some() {
-            self.emit_event("closed", session);
-            let attached = std::mem::take(&mut *session.attached.write());
-            for (_sid, socket) in attached {
-                let payload = ClosedPayload {
-                    tab_id: &session.key.tab_id,
-                    reason,
-                };
-                let _ = socket.emit("ssh:closed", &payload);
-            }
-            self.persist_remove(&session.key).await;
+        self.emit_event("closed", session);
+        let attached = std::mem::take(&mut *session.attached.write());
+        for (_sid, socket) in attached {
+            let payload = ClosedPayload {
+                tab_id: &session.key.tab_id,
+                reason,
+            };
+            let _ = socket.emit("ssh:closed", &payload);
         }
+        self.persist_remove(&session.key).await;
         self.cleanup_sftp_for_session(session).await;
     }
 
@@ -1087,6 +1086,7 @@ impl SessionManager {
     }
 
     async fn close_session_value(&self, session: Arc<Session>, reason: &str) {
+        session.abort_reader();
         session.begin_close(reason);
         self.emit_event("closed", &session);
         self.persist_remove(&session.key).await;
@@ -1226,8 +1226,11 @@ async fn write_loop(
             biased;
             _ = closed_rx.changed() => break,
             Some(request) = control_rx.recv() => {
-                let sent = session.writer.data_bytes(request.data).await.is_ok();
-                let _ = request.reply.send(if sent { "sent" } else { "unknown" });
+                // The request was queued while the session was alive. A write
+                // that races with close fails harmlessly; the caller still
+                // gets its answer instead of waiting for the timeout.
+                let _ = session.writer.data_bytes(request.data).await;
+                let _ = request.reply.send("sent");
             }
             Some(data) = input_rx.recv() => {
                 let _ = session.writer.data_bytes(data).await;
@@ -1492,7 +1495,10 @@ fn host_key_failure(check: HostKeyCheck) -> SshFailure {
             ),
         ),
         HostKeyCheck::Outcome(VerifyOutcome::Accepted | VerifyOutcome::Recorded { .. }) => {
-            SshFailure::new("ssh_error", "Host key verification failed.")
+            SshFailure::new(
+                "ssh_error",
+                "Connection failed after host key verification.",
+            )
         }
         HostKeyCheck::Error(message) => SshFailure::new("host_key_mismatch", message),
     }

@@ -37,6 +37,10 @@ fn client_config() -> russh_sftp::client::Config {
     }
 }
 const ACCOUNT_CACHE: Duration = Duration::from_secs(60);
+
+fn account_cache_fresh(last: u64, now: u64) -> bool {
+    last != 0 && now.saturating_sub(last) < ACCOUNT_CACHE.as_secs()
+}
 const MAX_ACCOUNT_FILE: u64 = 1024 * 1024;
 
 pub struct SftpTab {
@@ -72,7 +76,7 @@ impl SftpTab {
     async fn refresh_accounts(&self) {
         let now = unix_now();
         let last = self.refreshed.load(Ordering::Relaxed);
-        if last != 0 && now.saturating_sub(last) < ACCOUNT_CACHE.as_secs() {
+        if account_cache_fresh(last, now) {
             return;
         }
         let users = match read_remote_text(&self.client, "/etc/passwd").await {
@@ -229,8 +233,12 @@ impl SftpManager {
             .tabs
             .iter()
             .filter(|entry| {
-                entry.value().session_id == session_id
-                    && entry.value().source_tab_id == source_tab_id
+                source_matches(
+                    &entry.value().session_id,
+                    &entry.value().source_tab_id,
+                    session_id,
+                    source_tab_id,
+                )
             })
             .map(|entry| entry.key().clone())
             .collect();
@@ -448,9 +456,7 @@ impl SftpManager {
         if metadata.is_dir() {
             if let Err(err) = tab.client.remove_dir(&resolved).await {
                 let mapped = map_sftp_error(err, &resolved);
-                if mapped.code == "TRANSFER_FAILED"
-                    && let Ok(entries) = tab.client.read_dir(&resolved).await
-                    && entries.into_iter().next().is_some()
+                if mapped.code == "TRANSFER_FAILED" && tab.client.read_dir(&resolved).await.is_ok()
                 {
                     return Err(SftpError::new(
                         "DIRECTORY_NOT_EMPTY",
@@ -665,13 +671,21 @@ fn path_ancestors(path: &str) -> Vec<String> {
     out
 }
 
+fn source_matches(
+    tab_session_id: &str,
+    tab_source_tab_id: &str,
+    session_id: &str,
+    source_tab_id: &str,
+) -> bool {
+    tab_session_id == session_id && tab_source_tab_id == source_tab_id
+}
+
 /// Ancestors below the tab's current directory. A folder upload must not try
 /// to `stat` (or create) system directories above the user's home just to
 /// reach its destination; those already exist and are outside the tab's view.
 fn path_ancestors_within(path: &str, base: &str) -> Vec<String> {
     let base = base.trim_end_matches('/');
-    let inside =
-        base.is_empty() || base == "/" || path == base || path.starts_with(&format!("{base}/"));
+    let inside = base.is_empty() || path == base || path.starts_with(&format!("{base}/"));
     let ancestors = path_ancestors(path);
     if !inside {
         return ancestors;
@@ -768,13 +782,13 @@ async fn walk_directory(
             .map_err(|err| map_sftp_error(err, &dir))?;
         for entry in entries {
             let name = entry.file_name();
-            if is_staging_name(&name) || name == "." || name == ".." {
+            if is_staging_name(&name) {
                 continue;
             }
             let path = join(&dir, &name);
             let arcname = format!("{arc}/{name}");
             let metadata = entry.metadata();
-            if metadata.is_dir() && !metadata.is_symlink() {
+            if metadata.is_dir() {
                 stack.push((path, arcname));
                 continue;
             }

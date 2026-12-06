@@ -222,6 +222,17 @@ async fn api_auth_and_session_errors_are_covered() {
             State(state.clone()),
             token_headers(),
             axum::extract::Path(("abc".to_string(), "api".to_string())),
+            Json(json!({"cols": 80, "rows": 0}))
+        )
+        .await
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        api_resize(
+            State(state.clone()),
+            token_headers(),
+            axum::extract::Path(("abc".to_string(), "api".to_string())),
             Json(json!({"cols": 80, "rows": 24}))
         )
         .await
@@ -276,6 +287,16 @@ async fn api_auth_and_session_errors_are_covered() {
             State(state.clone()),
             token_headers(),
             Json(json!({"host": "", "username": ""}))
+        )
+        .await
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        api_create_session(
+            State(state.clone()),
+            token_headers(),
+            Json(json!({"host": "127.0.0.1", "username": ""}))
         )
         .await
         .status(),
@@ -601,6 +622,26 @@ async fn upload_and_sftp_http_errors_are_covered() {
             .status(),
         StatusCode::BAD_REQUEST
     );
+    let mut bad_tab = HashMap::new();
+    bad_tab.insert("session_id".to_string(), "abc".to_string());
+    bad_tab.insert("tab_id".to_string(), "bad!".to_string());
+    bad_tab.insert("path".to_string(), "/x".to_string());
+    assert_eq!(
+        sftp_download(State(state.clone()), Query(bad_tab))
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let mut empty_path = HashMap::new();
+    empty_path.insert("session_id".to_string(), "abc".to_string());
+    empty_path.insert("tab_id".to_string(), "api".to_string());
+    empty_path.insert("path".to_string(), String::new());
+    assert_eq!(
+        sftp_download(State(state.clone()), Query(empty_path))
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
     let mut params = HashMap::new();
     params.insert("session_id".to_string(), "abc".to_string());
     params.insert("tab_id".to_string(), "api".to_string());
@@ -610,6 +651,28 @@ async fn upload_and_sftp_http_errors_are_covered() {
             .await
             .status(),
         StatusCode::FORBIDDEN
+    );
+    let invalid_tab_bulk = BulkRequest {
+        session_id: "abc".to_string(),
+        tab_id: "bad!".to_string(),
+        paths: vec!["/x".to_string()],
+    };
+    assert_eq!(
+        sftp_bulk_download(State(state.clone()), Json(invalid_tab_bulk))
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let empty_path_bulk = BulkRequest {
+        session_id: "abc".to_string(),
+        tab_id: "api".to_string(),
+        paths: vec![String::new()],
+    };
+    assert_eq!(
+        sftp_bulk_download(State(state.clone()), Json(empty_path_bulk))
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
     );
     let bulk = BulkRequest {
         session_id: "abc".to_string(),
@@ -683,6 +746,14 @@ async fn shell_fallback_and_security_headers_are_covered() {
             .status(),
         StatusCode::OK
     );
+    for path in ["/_upload/x", "/sftp/x", "/socket.io/x"] {
+        let uri: Uri = path.parse().unwrap();
+        assert_eq!(
+            serve_fallback(uri, Extension(nonce.clone())).await.status(),
+            StatusCode::NOT_FOUND,
+            "{path}"
+        );
+    }
     let asset = ASSETS
         .get_dir("assets")
         .unwrap()

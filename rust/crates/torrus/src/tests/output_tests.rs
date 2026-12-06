@@ -41,6 +41,14 @@ fn trims_within_a_single_chunk() {
 }
 
 #[test]
+fn find_handles_empty_and_short_inputs() {
+    assert_eq!(find(b"", b""), None);
+    assert_eq!(find(b"ab", b"abc"), None);
+    assert_eq!(find(b"abc", b"b"), Some(1));
+    assert_eq!(find(b"abc", b"d"), None);
+}
+
+#[test]
 fn sanitize_strips_orphaned_alt_screen() {
     assert_eq!(&sanitize_replay(b"plain")[..], b"plain");
     assert_eq!(&sanitize_replay(b"orphan\x1b[?1049lkeep")[..], b"keep");

@@ -127,6 +127,8 @@ fn malformed_hashed_patterns_are_rejected() {
     assert!(!pattern_matches("|1|AAAA|AAAA", "example.com", 22));
     assert!(glob_match("foo*", "foo"));
     assert!(!glob_match("foo", "bar"));
+    assert!(!glob_match("ab", "abc"));
+    assert!(!glob_match("a?c", "abd"));
 }
 
 #[tokio::test]
