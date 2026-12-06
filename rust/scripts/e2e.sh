@@ -153,14 +153,16 @@ grep -q "$SID" "$WORK/sessions.json" || { echo "session descriptor missing" >&2;
 stop_torrus
 start_torrus
 for _ in $(seq 1 100); do
-  if curl -fsS "http://127.0.0.1:$WEB_PORT/api/v1/sessions" \
-    -H "Authorization: Bearer test-token" | grep -q "$SID"; then
+  SESSIONS=$(curl -fsS "http://127.0.0.1:$WEB_PORT/api/v1/sessions" \
+    -H "Authorization: Bearer test-token")
+  if grep -q "$SID" <<<"$SESSIONS"; then
     break
   fi
   sleep 0.1
 done
-curl -fsS "http://127.0.0.1:$WEB_PORT/api/v1/sessions/$SID/$TAB" \
-  -H "Authorization: Bearer test-token" | grep -q "$SID"
+STATUS=$(curl -fsS "http://127.0.0.1:$WEB_PORT/api/v1/sessions/$SID/$TAB" \
+  -H "Authorization: Bearer test-token")
+grep -q "$SID" <<<"$STATUS"
 curl -fsS -X DELETE "http://127.0.0.1:$WEB_PORT/api/v1/sessions/$SID/$TAB" \
   -H "Authorization: Bearer test-token" >/dev/null
 echo "session $SID restored after restart"
@@ -181,7 +183,8 @@ grep -q '__CSP_STYLE_NONCE__' "$WORK/index.html" && { echo "nonce placeholder no
 ASSET="$(grep -o '/assets/index-[^"]*\.js' "$WORK/index.html" | head -1)"
 [[ -n "$ASSET" ]] || { echo "no hashed entry asset found" >&2; exit 1; }
 curl -fsS -D "$WORK/asset-headers" -o /dev/null "http://127.0.0.1:$WEB_PORT$ASSET"
-curl -fsS "http://127.0.0.1:$WEB_PORT/metrics" | grep -q 'torrus_sessions_active' 
+METRICS=$(curl -fsS "http://127.0.0.1:$WEB_PORT/metrics")
+grep -q 'torrus_sessions_active' <<<"$METRICS"
 grep -qi 'cache-control: public, max-age=31536000, immutable' "$WORK/asset-headers"
 
 echo "e2e ok"
