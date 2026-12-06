@@ -696,5 +696,128 @@ mod tests {
         assert_eq!(sanitize_filename("../../etc/passwd"), "passwd");
         assert_eq!(sanitize_filename(".."), "");
         assert_eq!(sanitize_filename("normal.txt"), "normal.txt");
+        assert_eq!(sanitize_filename(""), "");
+        assert_eq!(sanitize_filename("."), "");
+        assert_eq!(sanitize_filename("a\\b.txt"), "b.txt");
+    }
+
+    fn store(max_sessions: usize) -> (Arc<UploadStore>, Arc<Config>) {
+        let config = Config {
+            upload_max_sessions: max_sessions,
+            max_upload_bytes: 10,
+            ..Config::default()
+        };
+        let config = Arc::new(config);
+        let sftp = SftpManager::new(config.clone());
+        (UploadStore::new(config.clone(), sftp), config)
+    }
+
+    #[tokio::test]
+    async fn init_rejects_invalid_requests() {
+        let (uploads, _config) = store(2);
+        let response = uploads
+            .init(Query(std::collections::HashMap::new()), Json(json!({})))
+            .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        let mut params = std::collections::HashMap::new();
+        params.insert("session_id".to_string(), "abc".to_string());
+        params.insert("tab_id".to_string(), "api".to_string());
+        let response = uploads
+            .init(Query(params.clone()), Json(json!({"filename": 1})))
+            .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let response = uploads
+            .init(
+                Query(params.clone()),
+                Json(json!({"filename": "..", "size": 1, "dir": "/"})),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let response = uploads
+            .init(
+                Query(params.clone()),
+                Json(json!({"filename": "a.txt", "size": 11, "dir": "/"})),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let response = uploads
+            .init(
+                Query(params),
+                Json(json!({"filename": "a.txt", "size": 1, "dir": "/"})),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+
+        let (zero, _config) = store(0);
+        let mut params = std::collections::HashMap::new();
+        params.insert("session_id".to_string(), "abc".to_string());
+        params.insert("tab_id".to_string(), "api".to_string());
+        let response = zero
+            .init(
+                Query(params),
+                Json(json!({"filename": "a.txt", "size": 1, "dir": "/"})),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn missing_uploads_return_not_found() {
+        let (uploads, _config) = store(2);
+        let id = "missing".to_string();
+        let query = Query(std::collections::HashMap::new());
+        assert_eq!(
+            uploads
+                .status(Path(id.clone()), query.clone())
+                .await
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            uploads
+                .put(Path(id.clone()), query.clone(), Body::empty())
+                .await
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            uploads
+                .complete(Path(id.clone()), query.clone())
+                .await
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            uploads.cancel(Path(id), query).await.status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(uploads.sweep().await, 0);
+        uploads.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn maintenance_stops_on_shutdown() {
+        let (uploads, _config) = store(1);
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(uploads.maintenance(rx));
+        tx.send(true).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[test]
+    fn helper_errors_keep_stable_codes() {
+        assert_eq!(
+            error(StatusCode::BAD_REQUEST, "x", "y").status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            sftp_error(SftpError::not_found("/x")).status(),
+            StatusCode::NOT_FOUND
+        );
+        assert!(unix_now() > 0);
     }
 }

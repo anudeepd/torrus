@@ -443,10 +443,10 @@ example.com ssh-ed25519 AAAA
         let path = dir.path().join("known_hosts");
         let store = HostKeyStore::new(path.clone(), false);
         let key = random_key();
-        match store.verify("example.test", 22, &key).await.unwrap() {
-            VerifyOutcome::Recorded { .. } => {}
-            other => panic!("expected Recorded, got {other:?}"),
-        }
+        assert!(matches!(
+            store.verify("example.test", 22, &key).await.unwrap(),
+            VerifyOutcome::Recorded { .. }
+        ));
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("example.test ssh-ed25519 "));
         assert_eq!(
@@ -455,10 +455,10 @@ example.com ssh-ed25519 AAAA
         );
 
         let other = random_key();
-        match store.verify("example.test", 22, &other).await.unwrap() {
-            VerifyOutcome::Mismatch { .. } => {}
-            outcome => panic!("expected Mismatch, got {outcome:?}"),
-        }
+        assert!(matches!(
+            store.verify("example.test", 22, &other).await.unwrap(),
+            VerifyOutcome::Mismatch { .. }
+        ));
     }
 
     #[tokio::test]
@@ -467,10 +467,10 @@ example.com ssh-ed25519 AAAA
         let path = dir.path().join("known_hosts");
         let key = random_key();
         let strict = HostKeyStore::new(path.clone(), true);
-        match strict.verify("strict.test", 22, &key).await.unwrap() {
-            VerifyOutcome::Unknown { .. } => {}
-            outcome => panic!("expected Unknown, got {outcome:?}"),
-        }
+        assert!(matches!(
+            strict.verify("strict.test", 22, &key).await.unwrap(),
+            VerifyOutcome::Unknown { .. }
+        ));
         let permissive = HostKeyStore::new(path.clone(), false);
         assert!(matches!(
             permissive.verify("strict.test", 22, &key).await.unwrap(),
@@ -486,5 +486,86 @@ example.com ssh-ed25519 AAAA
     fn store_host_uses_openssh_brackets() {
         assert_eq!(store_host("Example.COM", 22), "example.com");
         assert_eq!(store_host("Example.COM", 2222), "[example.com]:2222");
+    }
+
+    #[test]
+    fn malformed_known_hosts_lines_are_skipped() {
+        let entries = parse_known_hosts(
+            "\n# comment\n@unknown host key blob\n@revoked\nhost\nhost key\n\
+             @cert-authority *.example ssh-ed25519 AAAA\n",
+        );
+        assert!(entries.is_empty());
+    }
+
+    #[test]
+    fn malformed_hashed_patterns_are_rejected() {
+        assert!(!pattern_matches("|2|salt|hash", "example.com", 22));
+        assert!(!pattern_matches("|1|bad|bad", "example.com", 22));
+        assert!(!pattern_matches("|1|AAAA|bad", "example.com", 22));
+        assert!(!pattern_matches("|1|AAAA|AAAA", "example.com", 22));
+        assert!(glob_match("foo*", "foo"));
+        assert!(!glob_match("foo", "bar"));
+    }
+
+    #[tokio::test]
+    async fn revoked_and_unreadable_stores_are_handled() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("known_hosts");
+        let key = random_key();
+        let public = public_key_of(&key);
+        let key_type = public.algorithm().as_str().to_string();
+        let blob =
+            base64::engine::general_purpose::STANDARD_NO_PAD.encode(public.to_bytes().unwrap());
+        std::fs::write(&path, format!("@revoked revoked.test {key_type} {blob}\n")).unwrap();
+        let store = HostKeyStore::new(path.clone(), false);
+        assert!(matches!(
+            store.verify("revoked.test", 22, &key).await.unwrap(),
+            VerifyOutcome::Mismatch { .. }
+        ));
+        assert_eq!(store.path(), path.as_path());
+
+        let unreadable = HostKeyStore::new(dir.path().to_path_buf(), true);
+        assert!(matches!(
+            unreadable
+                .verify("unreadable.test", 22, &key)
+                .await
+                .unwrap(),
+            VerifyOutcome::Unknown { .. }
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn set_mode_updates_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mode");
+        std::fs::write(&path, b"x").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        set_mode(&path, 0o600).await;
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        set_mode(&dir.path().join("missing"), 0o600).await;
+    }
+
+    #[test]
+    fn malformed_hashed_pattern_helper_is_rejected() {
+        assert!(!hashed_pattern_matches("|2|salt|hash", "example.com"));
+    }
+
+    #[test]
+    fn known_fingerprints_lists_non_revoked_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("known_hosts");
+        std::fs::write(
+            &path,
+            "fingerprint.test ssh-ed25519 AAAA\n@revoked fingerprint.test ssh-rsa BBBB\n",
+        )
+        .unwrap();
+        let fingerprints = known_fingerprints(&path, "fingerprint.test", 22);
+        assert_eq!(fingerprints.len(), 1);
+        assert!(fingerprints.iter().next().unwrap().contains("ssh-ed25519"));
     }
 }

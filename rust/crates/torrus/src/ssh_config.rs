@@ -222,6 +222,41 @@ Host *
     }
 
     #[test]
+    fn parser_covers_ignored_and_duplicate_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config");
+        std::fs::write(
+            &path,
+            "BareKeyword\nHostName ignored-before-host\n\
+             Host prod\n  HostName first.example\n  HostName second.example\n\
+             User first\n  User second\n  Port 2222\n  Port 2223\n\
+             ProxyJump jump.example\n  ProxyJump other.example\n\
+             IdentityFile ~\n  IdentityFile ~/key\n  IdentityFile = /abs/key\n\
+             BadKey value\nHost *\n  User fallback\n",
+        )
+        .unwrap();
+        let resolved = resolve(&path, "prod");
+        assert_eq!(resolved.hostname.as_deref(), Some("first.example"));
+        assert_eq!(resolved.user.as_deref(), Some("first"));
+        assert_eq!(resolved.port, Some(2222));
+        assert_eq!(resolved.proxy_jump.as_deref(), Some("jump.example"));
+        assert_eq!(resolved.identity_files[0], home_dir());
+        assert_eq!(resolved.identity_files[1], home_dir().join("key"));
+        assert_eq!(resolved.identity_files[2], PathBuf::from("/abs/key"));
+    }
+
+    #[test]
+    fn keyword_and_glob_edge_cases() {
+        assert!(split_keyword("BareKeyword").is_none());
+        assert!(split_keyword("Key = ").is_none());
+        assert_eq!(split_keyword("Key=value"), Some(("Key", "value")));
+        assert!(glob_match("foo*", "foo"));
+        assert!(glob_match("f?o", "foo"));
+        assert!(!glob_match("foo", "bar"));
+        assert!(!block_matches(&["!bad".to_string()], "bad"));
+    }
+
+    #[test]
     fn missing_config_is_empty() {
         let resolved = resolve(Path::new("/does/not/exist"), "host");
         assert!(resolved.hostname.is_none());
