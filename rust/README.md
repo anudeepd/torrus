@@ -171,9 +171,10 @@ bash scripts/e2e.sh
 scripts/coverage.sh
 ```
 
-`scripts/coverage.sh` reports per-line production coverage from LCOV. Use that
-number: `llvm-cov report` also counts duplicate function instantiations from
-each binary, so its summary is lower even when every source line is exercised.
+`scripts/coverage.sh` reports per-line and per-branch production coverage from
+LCOV. Use those numbers: `llvm-cov report` also counts duplicate function
+instantiations from each binary, so its summary is lower even when every source
+line and branch is exercised.
 
 For a real browser run, install Playwright once and use the confirmation script:
 

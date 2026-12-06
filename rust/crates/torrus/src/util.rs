@@ -187,8 +187,6 @@ pub fn is_non_public_ip(ip: IpAddr) -> bool {
                 || v4.is_unspecified()
                 || v4.is_broadcast()
                 || (bits & 0xff00_0000) == 0x0000_0000 // 0.0.0.0/8
-                || (bits & 0xff00_0000) == 0x7f00_0000 // 127.0.0.0/8
-                || (bits & 0xffff_0000) == 0xa9fe_0000 // 169.254.0.0/16
                 || (bits & 0xf000_0000) == 0xf000_0000 // 240.0.0.0/4
                 || (bits & 0xffc0_0000) == 0x6440_0000 // 100.64.0.0/10
                 || (bits & 0xffff_ff00) == 0xc000_0000 // 192.0.0.0/24
@@ -205,7 +203,6 @@ pub fn is_non_public_ip(ip: IpAddr) -> bool {
                 || v6.is_multicast()
                 || (segments[0] & 0xfe00) == 0xfc00 // unique local
                 || (segments[0] & 0xffc0) == 0xfe80 // link-local
-                || (segments[0] & 0xff00) == 0xff00 // multicast
                 || (segments[0] & 0xffc0) == 0xfec0 // deprecated site-local
                 || (segments[0] == 0x2001 && segments[1] == 0x0db8) // documentation
                 || v6.to_ipv4_mapped().is_some_and(|v4| is_non_public_ip(IpAddr::V4(v4)))

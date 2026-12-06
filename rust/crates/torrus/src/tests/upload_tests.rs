@@ -73,6 +73,14 @@ async fn init_rejects_invalid_requests() {
         .await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 
+    let mut invalid_tab = std::collections::HashMap::new();
+    invalid_tab.insert("session_id".to_string(), "abc".to_string());
+    invalid_tab.insert("tab_id".to_string(), "bad!".to_string());
+    let response = uploads
+        .init(Query(invalid_tab), Json(json!({"filename": "a.txt"})))
+        .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
     let mut params = std::collections::HashMap::new();
     params.insert("session_id".to_string(), "abc".to_string());
     params.insert("tab_id".to_string(), "api".to_string());

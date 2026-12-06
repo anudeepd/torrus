@@ -149,9 +149,13 @@ const main = async () => {
       rows: 24,
     })
     assert((await cloned).ok !== false, 'clone failed')
+    const cloneSftp = await openSftp('edge-clone-sftp', 'edge-clone')
+    assert(cloneSftp.ok, 'clone sftp open failed')
     const closed = waitFor('ssh:closed', p => p.tab_id === source_tab_id)
     disconnect()
     await closed
+    const cloneList = await openSftp('edge-clone-sftp', 'edge-clone')
+    assert(cloneList.ok, 'clone sftp tab was closed with the source')
     disconnect('edge-clone')
     console.log('edge session ok')
   } else if (mode === 'bulk' || mode === 'bulk-limit') {
@@ -343,6 +347,65 @@ const main = async () => {
     assert(second.ok, `reopen failed: ${JSON.stringify(second)}`)
     disconnect()
     console.log('edge sftp reopen ok')
+  } else if (mode === 'invalid-events') {
+    const result = await connect()
+    assert(result.ok, `connect failed: ${JSON.stringify(result)}`)
+    const long = 'x'.repeat(300)
+    socket.emit('ssh:connect', {
+      session_id,
+      tab_id: 'edge-extra',
+      host: '127.0.0.1',
+      username: '',
+      password: 'x',
+      port: 22,
+    })
+    socket.emit('ssh:connect', {
+      session_id,
+      tab_id: 'edge-extra',
+      host: '127.0.0.1',
+      username: long,
+      password: 'x',
+      port: 22,
+    })
+    socket.emit('ssh:connect', {
+      session_id,
+      tab_id: 'edge-extra',
+      host: '127.0.0.1',
+      username: 'u',
+      password: 'x'.repeat(5000),
+      port: 22,
+    })
+    socket.emit('sftp:open', { session_id, tab_id: 'bad!', source_tab_id })
+    socket.emit('sftp:open', { session_id, tab_id, source_tab_id: 'bad!' })
+    socket.emit('sftp:mkdirs', {
+      session_id,
+      tab_id: 'bad!',
+      request_id: 'req',
+      paths: ['/x'],
+    })
+    socket.emit('sftp:mkdirs', {
+      session_id,
+      tab_id,
+      request_id: 'bad!',
+      paths: ['/x'],
+    })
+    socket.emit('sftp:close', { session_id, tab_id: 'bad!' })
+    socket.emit('sftp:list', { session_id, tab_id: 'bad!', path: '.' })
+    await new Promise(resolve => setTimeout(resolve, 300))
+    disconnect()
+    console.log('edge invalid events ok')
+  } else if (mode === 'delete-dir') {
+    const result = await connect()
+    assert(result.ok, `connect failed: ${JSON.stringify(result)}`)
+    const open = await openSftp()
+    assert(open.ok, `open failed: ${JSON.stringify(open)}`)
+    const dir = open.path.replace(/\/$/, '')
+    const deleted = waitFor('sftp:delete:result', p => p.tab_id === tab_id)
+    socket.emit('sftp:delete', { session_id, tab_id, paths: [dir + '/sub'] })
+    const value = await deleted
+    assert(value.ok === false, 'non-empty delete should fail')
+    disconnect()
+    console.log('edge delete dir ok')
   } else if (mode === 'stall' || mode === 'drop-data') {
     const result = await connect()
     assert(result.ok, `connect failed: ${JSON.stringify(result)}`)
@@ -492,11 +555,31 @@ const main = async () => {
     assert(!result.ok, `expected auth failure, got ${JSON.stringify(result)}`)
     console.log(`edge ${mode} code=${result.payload.code}`)
     console.log(`edge ${mode} ok`)
+  } else if (mode === 'silent') {
+    const result = await connect()
+    assert(result.ok, `connect failed: ${JSON.stringify(result)}`)
+    const restored = waitFor('session:restored', p => p.tab_id === source_tab_id)
+    socket.emit('session:register', {
+      session_id,
+      tab_id: source_tab_id,
+      resume: { stream: 'other-stream', offset: 0 },
+    })
+    assert((await restored).status === 'active', 'reset restore should be active')
+    disconnect()
+    console.log('edge silent ok')
   } else if (mode === 'probe-fail' || mode === 'probe-big' || mode === 'tmux-off') {
     const result = await connect()
     assert(result.ok, `connect failed: ${JSON.stringify(result)}`)
     disconnect()
     console.log(`edge ${mode} ok`)
+  } else if (mode === 'kex-drop') {
+    const result = await connect()
+    assert(!result.ok, `expected transport failure, got ${JSON.stringify(result)}`)
+    assert(
+      result.payload.code !== 'host_key_mismatch',
+      `expected a generic transport failure, got ${JSON.stringify(result)}`,
+    )
+    console.log(`edge kex drop ok (${result.payload.code})`)
   } else if (mode === 'agent-cert' || mode === 'id-cert' || mode === 'bad-agent') {
     const result = await connect(source_tab_id, session_id, '')
     assert(!result.ok && result.payload.code === 'auth_failed', `expected auth failure, got ${JSON.stringify(result)}`)

@@ -72,6 +72,7 @@ fn parser_covers_ignored_and_duplicate_keys() {
 fn keyword_and_glob_edge_cases() {
     assert!(split_keyword("BareKeyword").is_none());
     assert!(split_keyword("Key = ").is_none());
+    assert!(split_keyword("= value").is_none());
     assert_eq!(split_keyword("Key=value"), Some(("Key", "value")));
     assert!(glob_match("foo*", "foo"));
     assert!(glob_match("f?o", "foo"));
