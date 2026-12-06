@@ -98,8 +98,8 @@ Against local terminals (different layer — see the caveat below):
 | Metric | Torrus | Ghostty 1.4 | Rex 1.0.1 |
 |---|---:|---:|---:|
 | Idle RSS | **4.9 MiB** | 120.7 MiB (app) | 45.1 MiB (server) |
-| Peak RSS, 256 MiB stream | **11.3 MiB** | 172.9 MiB | 116.4 MiB |
-| 256 MiB output ingestion | **327–343 MiB/s** | 211–215 MiB/s (includes render) | 353–371 MiB/s |
+| Peak RSS, 256 MiB stream | **10.2 MiB** | 172.9 MiB | 116.4 MiB |
+| 256 MiB output ingestion | **316–322 MiB/s** | 211–215 MiB/s (includes render) | 353–371 MiB/s |
 | Startup | **11 ms** | 228–237 ms warm | 57 ms |
 | Footprint | **11 MB binary** | 67 MB app | 114 MB app |
 
