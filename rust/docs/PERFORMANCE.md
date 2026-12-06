@@ -89,3 +89,45 @@ of the 10 KiB window.
   transport.
 - **HTTP streaming.** Downloads, bulk ZIPs and uploads stream; the only full
   file in memory is the inline-download path, capped at 5 MiB by default.
+
+## Comparison with local terminals (Ghostty / Rex)
+
+These are **not the same layer**. Ghostty is a local GPU terminal: its number
+includes terminal parsing and rendering. Rex is a local multiplexer server plus
+an optional GUI client; the server number below has no GUI client attached.
+Torrus is a remote SSH gateway; its number is the SSH → server → WebSocket path
+with a Node Socket.IO client draining bytes, **not** xterm.js rendering in a
+browser. Read this as an output-ingestion and footprint comparison, not a
+rendered-frames score.
+
+Environment: macOS 27.2.1 arm64, 256 MiB cached text payload (80-column lines),
+three runs. Ghostty 1.4.0, Rex 1.0.1, Torrus release build with the mock SSH
+server.
+
+| Metric | Torrus | Ghostty 1.4.0 | Rex 1.0.1 |
+|---|---:|---:|---:|
+| Idle RSS | **4.9 MiB** (server) | 120.7 MiB (app; +9.8 MiB login child) | 45.1 MiB (server, no sessions) |
+| Peak RSS while streaming 256 MiB | **11.3 MiB** | 172.9 MiB | 116.4 MiB |
+| 256 MiB output ingestion | **327–343 MiB/s** | 211–215 MiB/s (includes render) | 353–371 MiB/s (no GUI client) |
+| Startup to ready/command | **11 ms** (`/healthz`) | 228–237 ms warm; 554 ms cold | 57 ms (server listening) |
+| Install footprint | **11 MB binary** | 67 MB app (43 MB binary) | 114 MB app (35 MB binary) |
+
+How each was measured:
+
+- **Torrus**: `TORRUS_MOCK_STREAM_FILE=payload ./mock_ssh 12310`, then
+  `node rust/scripts/stream.mjs http://127.0.0.1:18130 12310 268435456`.
+  The mock SSH server streams the file on shell open; the Node client uses the
+  frontend's Socket.IO client and drains binary events without xterm.js.
+- **Ghostty**: `open -na Ghostty.app --args --initial-command=<script>`, where
+  the script does `cat payload` and writes high-resolution timestamps around
+  it. RSS is sampled from the `ghostty` process while the same script runs.
+- **Rex**: `rex new` for a session, then three
+  `rex run -s <id> --shell=none --wait -- /bin/sh -c 'cat payload'` runs.
+  RSS is sampled from the Rex server process; no Rex GUI client is attached.
+
+Interpretation: Torrus is competitive on raw server-side output throughput
+(within the same range as a local multiplexer server) while using roughly a
+tenth of the memory and starting an order of magnitude faster. Ghostty remains
+the better local rendering experience because it is a native GPU terminal; that
+is outside Torrus's job. A browser xterm.js client will add its own rendering
+CPU and tab memory, which this table does not include.

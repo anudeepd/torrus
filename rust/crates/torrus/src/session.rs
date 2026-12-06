@@ -153,6 +153,11 @@ impl Session {
         !self.closed.load(Ordering::Acquire) && !self.handle.is_closed()
     }
 
+    /// A clone of the SSH transport handle, for SFTP/upload channels.
+    pub fn ssh_handle(&self) -> Arc<Handle<ClientHandler>> {
+        self.handle.clone()
+    }
+
     /// Open an additional channel on this session's SSH transport.
     pub async fn open_channel(&self) -> Result<russh::Channel<client::Msg>, russh::Error> {
         self.handle.channel_open_session().await
@@ -442,7 +447,6 @@ impl Drop for PendingGuard<'_> {
 pub struct SessionManager {
     config: Arc<Config>,
     store: Arc<HostKeyStore>,
-    _io: socketioxide::SocketIo,
     sessions: DashMap<SessionKey, Arc<Session>>,
     pending: SyncMutex<HashSet<SessionKey>>,
     sid_map: DashMap<String, HashSet<SessionKey>>,
@@ -453,16 +457,11 @@ pub struct SessionManager {
 }
 
 impl SessionManager {
-    pub fn new(
-        config: Arc<Config>,
-        store: Arc<HostKeyStore>,
-        _io: socketioxide::SocketIo,
-    ) -> Arc<Self> {
+    pub fn new(config: Arc<Config>, store: Arc<HostKeyStore>) -> Arc<Self> {
         let permits = Arc::new(Semaphore::new(config.max_sessions));
         Arc::new(Self {
             config,
             store,
-            _io,
             sessions: DashMap::new(),
             pending: SyncMutex::new(HashSet::new()),
             sid_map: DashMap::new(),

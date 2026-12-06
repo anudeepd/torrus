@@ -24,7 +24,7 @@ use tokio_util::io::ReaderStream;
 
 use crate::config::Config;
 use crate::error::{SftpError, map_sftp_error};
-use crate::session::Session;
+use crate::session::{ClientHandler, Session};
 use crate::util::{basename, dedupe_arcname, dirname, join, resolve_remote_path};
 
 const STAGING_MARKER: &str = ".upload-part-";
@@ -37,6 +37,7 @@ pub struct SftpTab {
     pub tab_id: String,
     pub target: (String, u16, String),
     pub is_root: bool,
+    ssh_handle: Arc<russh::client::Handle<ClientHandler>>,
     client: Arc<SftpSession>,
     cwd: RwLock<String>,
     home: String,
@@ -186,6 +187,7 @@ impl SftpManager {
             tab_id: sftp_tab_id.to_string(),
             target: (session.host.clone(), session.port, session.username.clone()),
             is_root: session.is_root,
+            ssh_handle: session.ssh_handle(),
             client,
             cwd: RwLock::new(cwd),
             home,
@@ -679,21 +681,37 @@ impl SftpManager {
         let tab = self
             .get_checked(tab_id, session_id)
             .ok_or_else(SftpError::connection_closed)?;
-        tab.client
+        // Each upload gets its own subsystem channel: a large write cannot
+        // queue in front of an interactive directory listing, and closing the
+        // upload cannot close the tab's browsing channel.
+        let channel = tab
+            .ssh_handle
+            .channel_open_session()
+            .await
+            .map_err(|_| SftpError::connection_closed())?;
+        channel
+            .request_subsystem(true, "sftp")
+            .await
+            .map_err(|err| map_sftp_error(err, ""))?;
+        let client = Arc::new(
+            SftpSession::new(channel.into_stream())
+                .await
+                .map_err(|err| SftpError::failed(err.to_string()))?,
+        );
+        client
             .metadata(directory)
             .await
             .map_err(|err| map_sftp_error(err, directory))?;
         let staging = join(directory, &staging_name(filename, upload_id));
         let destination = join(directory, filename);
-        let file = tab
-            .client
+        let file = client
             .open_with_flags(
                 &staging,
                 OpenFlags::CREATE | OpenFlags::WRITE | OpenFlags::TRUNCATE,
             )
             .await
             .map_err(|err| map_sftp_error(err, &staging))?;
-        Ok((tab.client.clone(), file, staging, destination))
+        Ok((client, file, staging, destination))
     }
 
     /// Resolve an upload destination (used before opening a staging file).

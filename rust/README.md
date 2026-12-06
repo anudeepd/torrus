@@ -93,6 +93,21 @@ server:
 | 1 MiB terminal echo | **71.4 MiB/s** | 4.9 MiB/s |
 | Release binary | **11 MB** (frontend embedded) | n/a |
 
+Against local terminals (different layer — see the caveat below):
+
+| Metric | Torrus | Ghostty 1.4 | Rex 1.0.1 |
+|---|---:|---:|---:|
+| Idle RSS | **4.9 MiB** | 120.7 MiB (app) | 45.1 MiB (server) |
+| Peak RSS, 256 MiB stream | **11.3 MiB** | 172.9 MiB | 116.4 MiB |
+| 256 MiB output ingestion | **327–343 MiB/s** | 211–215 MiB/s (includes render) | 353–371 MiB/s |
+| Startup | **11 ms** | 228–237 ms warm | 57 ms |
+| Footprint | **11 MB binary** | 67 MB app | 114 MB app |
+
+Torrus's number is the server/SSH/WebSocket path with a draining Socket.IO
+client, not xterm.js rendering. Ghostty is a local GPU terminal and Rex was
+measured as a server without its GUI client. See
+[docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the exact commands and caveats.
+
 The echo test measures the full path: browser-style Socket.IO input → SSH →
 remote echo → Socket.IO binary output. It is a localhost sanity benchmark, not
 a WAN claim. See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for methodology and

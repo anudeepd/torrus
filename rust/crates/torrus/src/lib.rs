@@ -49,7 +49,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         .build_layer();
 
     let sftp = SftpManager::new(config.clone());
-    let sessions = SessionManager::new(config.clone(), store, io.clone());
+    let sessions = SessionManager::new(config.clone(), store);
     sessions.set_sftp_manager(&sftp);
     let uploads = UploadStore::new(config.clone(), sftp.clone());
     let state = AppState::new(
