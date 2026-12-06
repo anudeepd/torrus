@@ -140,6 +140,7 @@ grep -q '__CSP_STYLE_NONCE__' "$WORK/index.html" && { echo "nonce placeholder no
 ASSET="$(grep -o '/assets/index-[^"]*\.js' "$WORK/index.html" | head -1)"
 [[ -n "$ASSET" ]] || { echo "no hashed entry asset found" >&2; exit 1; }
 curl -fsS -D "$WORK/asset-headers" -o /dev/null "http://127.0.0.1:$WEB_PORT$ASSET"
+curl -fsS "http://127.0.0.1:$WEB_PORT/metrics" | grep -q 'torrus_sessions_active' 
 grep -qi 'cache-control: public, max-age=31536000, immutable' "$WORK/asset-headers"
 
 echo "e2e ok"
