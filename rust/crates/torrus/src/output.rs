@@ -168,6 +168,8 @@ mod tests {
         ring.append(Bytes::from_static(b"efgh"));
         assert_eq!(ring.len(), 8);
         assert_eq!(ring.start_offset(), 0);
+        let skipped = ring.chunks_from(2).unwrap();
+        assert_eq!(skipped.iter().map(|(_, c)| c.len()).sum::<usize>(), 6);
         ring.append(Bytes::from_static(b"ijkl"));
         assert_eq!(ring.len(), 12);
         assert_eq!(ring.start_offset(), 4);
@@ -176,6 +178,18 @@ mod tests {
         assert_eq!(chunks.last().unwrap().0, 12);
         assert!(ring.chunks_from(0).is_none());
         assert!(ring.chunks_from(13).is_none());
+    }
+
+    #[test]
+    fn empty_ring_and_empty_append_are_noops() {
+        let mut ring = OutputRing::new(0);
+        assert!(ring.is_empty());
+        assert_eq!(ring.len(), 0);
+        assert_eq!(ring.start_offset(), 0);
+        ring.append(Bytes::new());
+        assert!(ring.is_empty());
+        assert_eq!(ring.chunks_from(0).unwrap().len(), 0);
+        assert_eq!(&ring.snapshot()[..], b"");
     }
 
     #[test]
@@ -198,6 +212,14 @@ mod tests {
         assert_eq!(
             &sanitize_replay(b"\x1b[?1049lold\x1b[?1049lnew\x1b[?47lnewer")[..],
             b"newer"
+        );
+        assert_eq!(
+            &sanitize_replay(b"before\x1b[?1049hafter")[..],
+            b"before\x1b[?1049hafter"
+        );
+        assert_eq!(
+            &sanitize_replay(b"\x1b[?1049hentry\x1b[?1049lexit")[..],
+            b"\x1b[?1049hentry\x1b[?1049lexit"
         );
     }
 }

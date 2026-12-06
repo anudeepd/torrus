@@ -19,7 +19,7 @@ pub async fn resolve_target(
         return Err(SshFailure::invalid_request());
     }
     let literal = host.parse::<IpAddr>().ok();
-    let mut addrs: Vec<SocketAddr> = if let Some(ip) = literal {
+    let addrs: Vec<SocketAddr> = if let Some(ip) = literal {
         vec![SocketAddr::new(ip, port)]
     } else {
         let resolved = tokio::net::lookup_host((host, port)).await.map_err(|err| {
@@ -34,6 +34,13 @@ pub async fn resolve_target(
         }
         out
     };
+    validate_addrs(addrs, allow_private)
+}
+
+fn validate_addrs(
+    mut addrs: Vec<SocketAddr>,
+    allow_private: bool,
+) -> Result<Vec<SocketAddr>, SshFailure> {
     if addrs.is_empty() {
         return Err(SshFailure::unreachable());
     }
@@ -69,5 +76,45 @@ mod tests {
     async fn opt_in_allows_loopback() {
         let addrs = resolve_target("127.0.0.1", 22, true).await.unwrap();
         assert_eq!(addrs[0].port(), 22);
+    }
+
+    #[tokio::test]
+    async fn empty_host_is_rejected() {
+        let err = resolve_target("  []  ", 22, false).await.unwrap_err();
+        assert_eq!(err.code, "invalid_request");
+    }
+
+    #[tokio::test]
+    async fn unresolved_host_is_unreachable() {
+        let err = resolve_target("definitely-not-a-host.invalid", 22, false)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "host_unreachable");
+    }
+
+    #[tokio::test]
+    async fn hostname_resolution_returns_sorted_addresses() {
+        let addrs = resolve_target("localhost", 22, true).await.unwrap();
+        assert!(!addrs.is_empty());
+        assert!(
+            addrs
+                .windows(2)
+                .all(|pair| !(pair[0].is_ipv6() && pair[1].is_ipv4()))
+        );
+        let v6 = resolve_target("::1", 22, true).await.unwrap();
+        assert!(matches!(v6[0], SocketAddr::V6(_)));
+    }
+
+    #[test]
+    fn empty_and_mixed_address_lists_are_validated() {
+        assert_eq!(
+            validate_addrs(Vec::new(), false).unwrap_err().code,
+            "host_unreachable"
+        );
+        let v4: SocketAddr = "1.1.1.1:22".parse().unwrap();
+        let v6: SocketAddr = "[2606:4700:4700::1111]:22".parse().unwrap();
+        let sorted = validate_addrs(vec![v6, v4], false).unwrap();
+        assert!(sorted[0].is_ipv4());
+        assert!(sorted[1].is_ipv6());
     }
 }
