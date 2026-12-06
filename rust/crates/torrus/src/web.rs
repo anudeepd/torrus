@@ -1510,6 +1510,18 @@ mod tests {
     }
 
     #[test]
+    fn rate_limiter_prunes_large_key_sets() {
+        let limiter = RateLimiter::new();
+        {
+            let mut hits = limiter.hits.lock();
+            for index in 0..10_001 {
+                hits.insert(format!("key-{index}"), vec![Instant::now()]);
+            }
+        }
+        assert!(limiter.allow("new-key"));
+    }
+
+    #[test]
     fn asset_shell_is_embedded() {
         assert!(ASSETS.get_file("index.html").is_some());
         assert!(ASSETS.get_file("assets").is_none());
@@ -1772,6 +1784,171 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn api_handlers_reject_missing_auth_and_keys() {
+        let (state, _dir) = test_state();
+        let empty = HeaderMap::new();
+        fn bad_key() -> axum::extract::Path<(String, String)> {
+            axum::extract::Path(("bad!".to_string(), "api".to_string()))
+        }
+        assert_eq!(
+            api_list_sessions(State(state.clone()), empty.clone())
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            api_create_session(
+                State(state.clone()),
+                empty.clone(),
+                Json(json!({"host": "h", "username": "u"}))
+            )
+            .await
+            .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            api_session_status(State(state.clone()), empty.clone(), bad_key())
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            api_delete_session(State(state.clone()), empty.clone(), bad_key())
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            api_input(
+                State(state.clone()),
+                empty.clone(),
+                bad_key(),
+                Json(json!({"data": "x"}))
+            )
+            .await
+            .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            api_resize(
+                State(state.clone()),
+                empty.clone(),
+                bad_key(),
+                Json(json!({"cols": 1, "rows": 1}))
+            )
+            .await
+            .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            api_interrupt(State(state.clone()), empty.clone(), bad_key())
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            api_output(
+                State(state.clone()),
+                empty.clone(),
+                bad_key(),
+                Query(HashMap::new())
+            )
+            .await
+            .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            api_capture(State(state.clone()), empty.clone(), bad_key())
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            api_wait(
+                State(state.clone()),
+                empty.clone(),
+                bad_key(),
+                Query(HashMap::new())
+            )
+            .await
+            .status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        assert_eq!(
+            api_input(
+                State(state.clone()),
+                token_headers(),
+                bad_key(),
+                Json(json!({"data": "x"}))
+            )
+            .await
+            .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            api_resize(
+                State(state.clone()),
+                token_headers(),
+                bad_key(),
+                Json(json!({"cols": 1, "rows": 1}))
+            )
+            .await
+            .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            api_interrupt(State(state.clone()), token_headers(), bad_key())
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            api_output(
+                State(state.clone()),
+                token_headers(),
+                bad_key(),
+                Query(HashMap::new())
+            )
+            .await
+            .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            api_capture(State(state.clone()), token_headers(), bad_key())
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            api_wait(
+                State(state.clone()),
+                token_headers(),
+                bad_key(),
+                Query(HashMap::new())
+            )
+            .await
+            .status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        let mut no_token = (*state.config).clone();
+        no_token.api_token = None;
+        let no_token_state = AppState::new(
+            Arc::new(no_token),
+            state.sessions.clone(),
+            state.sftp.clone(),
+            state.uploads.clone(),
+        );
+        assert_eq!(
+            api_events(State(no_token_state), empty, Query(HashMap::new()))
+                .await
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[tokio::test]
     async fn upload_wrappers_forward_missing_sessions() {
         let (state, _dir) = test_state();
         let query = Query(HashMap::new());
@@ -1955,6 +2132,15 @@ mod tests {
             serve_fallback(Uri::from_static("/api/missing"), Extension(nonce.clone()))
                 .await
                 .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            serve_fallback(
+                Uri::from_static("/assets/missing"),
+                Extension(nonce.clone())
+            )
+            .await
+            .status(),
             StatusCode::NOT_FOUND
         );
         assert_eq!(

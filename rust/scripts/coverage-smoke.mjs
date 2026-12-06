@@ -35,16 +35,6 @@ const main = async () => {
   emit('ssh:connect', { session_id: 'cov', tab_id: 'cov3', host: 'a'.repeat(256), username: 'u', password: 'p' })
   emit('ssh:connect', { session_id: 'cov', tab_id: 'cov4', host: '127.0.0.1', port: 0, username: 'u', password: 'p' })
   emit('ssh:connect', { session_id: 'cov', tab_id: 'cov5', host: '127.0.0.1', port: 1, username: 'u', password: 'p', cols: 5000, rows: 5000 })
-  for (let index = 0; index < 11; index += 1) {
-    emit('ssh:connect', {
-      session_id: 'cov',
-      tab_id: `cov-rate-${index}`,
-      host: '127.0.0.1',
-      port: 1,
-      username: 'u',
-      password: 'p',
-    })
-  }
 
   emit('ssh:input', { session_id: '', tab_id: '' })
   emit('ssh:input', { session_id: 'cov', tab_id: 'cov', data: 1 })
