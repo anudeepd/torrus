@@ -100,6 +100,24 @@ await request(
 )
 console.log('ssh key auth ok')
 
+const aliasCreated = await request('/api/v1/sessions', {
+  method: 'POST',
+  body: JSON.stringify({
+    host: 'mockalias',
+    port: 22,
+    username: 'tester',
+    cols: 80,
+    rows: 24,
+    capture: false,
+  }),
+})
+assert(aliasCreated.status === 200, `ssh config alias failed ${aliasCreated.status} ${aliasCreated.text}`)
+await request(
+  `/api/v1/sessions/${aliasCreated.json.session_id}/${aliasCreated.json.tab_id}`,
+  { method: 'DELETE' },
+)
+console.log('ssh config alias ok')
+
 for (let attempt = 0; attempt < 40; attempt += 1) {
   if (eventText.includes('event: opened') && eventText.includes('event: closed')) break
   await new Promise(resolve => setTimeout(resolve, 50))

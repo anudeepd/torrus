@@ -12,6 +12,7 @@ pub mod netcheck;
 pub mod output;
 pub mod session;
 pub mod sftp;
+pub mod ssh_config;
 pub mod upload;
 pub mod util;
 pub mod web;
@@ -73,6 +74,10 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let sessions_task = tokio::spawn(sessions.clone().maintenance(shutdown_rx.clone()));
     let uploads_task = tokio::spawn(uploads.clone().maintenance(shutdown_rx));
+    tokio::spawn({
+        let sessions = sessions.clone();
+        async move { sessions.restore_persisted().await }
+    });
 
     let url = config.origin();
     tracing::info!(%url, "torrus listening");
