@@ -9,6 +9,7 @@ WEB_PORT="${1:-18080}"
 SSH_PORT_A="${2:-12241}"
 SSH_PORT_B="${3:-12242}"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/torrus-e2e.XXXXXX")"
+ssh-keygen -q -t ed25519 -N "" -f "$WORK/id_ed25519" >/dev/null
 TORRUS_PID=""
 MOCK_PID=""
 
@@ -23,6 +24,9 @@ trap cleanup EXIT
 start_torrus() {
   TORRUS_SSH_KNOWN_HOSTS="$WORK/known_hosts" \
   TORRUS_ALLOW_PRIVATE_HOSTS=true \
+  TORRUS_API_TOKEN=test-token \
+  TORRUS_SSH_IDENTITY="$WORK/id_ed25519" \
+  TORRUS_SSH_AGENT=0 \
   TORRUS_LOG_FILE="$WORK/torrus.log" \
   "$RUST_DIR/target/debug/torrus" serve --no-browser --host 127.0.0.1 --port "$WEB_PORT" \
     >"$WORK/torrus.stdout" 2>&1 &
@@ -99,6 +103,11 @@ start_mock "$SSH_PORT_A"
 node "$RUST_DIR/scripts/ssh-smoke.mjs" "http://127.0.0.1:$WEB_PORT" 127.0.0.1 "$SSH_PORT_A"
 stop_mock
 
+echo "== multi-client session =="
+start_mock "$SSH_PORT_A"
+node "$RUST_DIR/scripts/multi-client.mjs" "http://127.0.0.1:$WEB_PORT" "$SSH_PORT_A"
+stop_mock "$SSH_PORT_A"
+
 echo "== host key pinning =="
 start_mock "$SSH_PORT_A"
 node "$RUST_DIR/scripts/connect-once.mjs" "http://127.0.0.1:$WEB_PORT" "$SSH_PORT_A" connected
@@ -109,6 +118,11 @@ stop_mock "$SSH_PORT_A"
 rm -f "$WORK/known_hosts"
 start_mock "$SSH_PORT_A"
 node "$RUST_DIR/scripts/connect-once.mjs" "http://127.0.0.1:$WEB_PORT" "$SSH_PORT_A" connected
+stop_mock "$SSH_PORT_A"
+
+echo "== agent API =="
+start_mock "$SSH_PORT_A"
+TORRUS_API_TOKEN=test-token node "$RUST_DIR/scripts/api-smoke.mjs" "http://127.0.0.1:$WEB_PORT" "$SSH_PORT_A"
 stop_mock "$SSH_PORT_A"
 
 echo "== sftp and uploads =="

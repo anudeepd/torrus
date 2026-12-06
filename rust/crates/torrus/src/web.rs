@@ -6,11 +6,12 @@ use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Extension, Path, Query, Request, State};
-use axum::http::{HeaderName, HeaderValue, StatusCode, Uri, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use base64::Engine as _;
 use bytes::Bytes;
 use include_dir::{Dir, include_dir};
 use serde::Deserialize;
@@ -24,7 +25,7 @@ use zeroize::Zeroizing;
 
 use crate::config::{Config, public_config};
 use crate::error::{SftpError, SshFailure};
-use crate::session::{SessionKey, SessionManager, parse_key};
+use crate::session::{ConnectRequest, SessionKey, SessionManager, parse_key};
 use crate::sftp::{SftpManager, SftpTab, attachment_disposition};
 use crate::upload::UploadStore;
 use crate::util::{as_str, as_u64, random_token, valid_id};
@@ -110,6 +111,23 @@ pub fn router(state: AppState, io_layer: SocketIoLayer) -> Router {
         .route("/{id}/complete", post(upload_complete))
         .layer(DefaultBodyLimit::disable());
 
+    let api = Router::new()
+        .route("/sessions", get(api_list_sessions).post(api_create_session))
+        .route(
+            "/sessions/{session_id}/{tab_id}",
+            get(api_session_status).delete(api_delete_session),
+        )
+        .route("/sessions/{session_id}/{tab_id}/input", post(api_input))
+        .route("/sessions/{session_id}/{tab_id}/resize", post(api_resize))
+        .route(
+            "/sessions/{session_id}/{tab_id}/interrupt",
+            post(api_interrupt),
+        )
+        .route("/sessions/{session_id}/{tab_id}/output", get(api_output))
+        .route("/sessions/{session_id}/{tab_id}/capture", get(api_capture))
+        .route("/sessions/{session_id}/{tab_id}/wait", post(api_wait))
+        .layer(DefaultBodyLimit::max(16 * 1024 * 1024));
+
     let app = Router::new()
         .route("/", get(serve_shell))
         .route("/api/config", get(api_config))
@@ -122,6 +140,7 @@ pub fn router(state: AppState, io_layer: SocketIoLayer) -> Router {
         .route("/sftp/download", get(sftp_download))
         .route("/sftp/bulk-download", post(sftp_bulk_download))
         .nest("/_upload", uploads)
+        .nest("/api/v1", api)
         .fallback(serve_fallback)
         .with_state(state);
 
@@ -308,6 +327,306 @@ async fn sftp_bulk_download(
                 "Response failed.",
             )
         })
+}
+
+fn api_authorized(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
+    let Some(token) = state.config.api_token.as_deref() else {
+        return Err(api_error(StatusCode::NOT_FOUND, "not_found", "Not found."));
+    };
+    let supplied = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    let expected = format!("Bearer {token}");
+    if constant_time_eq(supplied.as_bytes(), expected.as_bytes()) {
+        Ok(())
+    } else {
+        Err(api_error(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "A valid bearer token is required.",
+        ))
+    }
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (a, b) in left.iter().zip(right) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+fn api_session_key(session_id: &str, tab_id: &str) -> Result<SessionKey, Response> {
+    parse_key(session_id, tab_id).ok_or_else(|| {
+        api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Invalid session or tab ID.",
+        )
+    })
+}
+
+async fn api_list_sessions(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(response) = api_authorized(&state, &headers) {
+        return response;
+    }
+    Json(json!({"sessions": state.sessions.list()})).into_response()
+}
+
+async fn api_create_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(response) = api_authorized(&state, &headers) {
+        return response;
+    }
+    let host = as_str(body.get("host"), "").trim().to_string();
+    let username = as_str(body.get("username"), "").trim().to_string();
+    let password = as_str(body.get("password"), "").to_string();
+    let port = as_u64(body.get("port"), 22);
+    let cols = as_u64(body.get("cols"), 220).min(1000) as u32;
+    let rows = as_u64(body.get("rows"), 50).min(1000) as u32;
+    if host.is_empty() || username.is_empty() || !(1..=65535).contains(&port) {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "host, username and port are required.",
+        );
+    }
+    let session_id = crate::util::random_hex_32();
+    let tab_id = "api".to_string();
+    let request = ConnectRequest {
+        key: SessionKey::new(&session_id, &tab_id),
+        host,
+        port: port as u16,
+        username,
+        password: zeroize::Zeroizing::new(password),
+        cols,
+        rows,
+        capture: body.get("capture").and_then(Value::as_bool).unwrap_or(true),
+    };
+    match state.sessions.connect_api(request).await {
+        Ok(session) => Json(json!({
+            "session_id": session.key.session_id,
+            "tab_id": session.key.tab_id,
+            "stream_id": session.stream_id,
+            "generation": session.generation,
+            "capture": session.capture_enabled(),
+        }))
+        .into_response(),
+        Err(err) => {
+            let status = match err.code {
+                "invalid_request" => StatusCode::BAD_REQUEST,
+                "private_host_blocked" | "auth_failed" => StatusCode::FORBIDDEN,
+                "capacity_reached" | "rate_limited" => StatusCode::TOO_MANY_REQUESTS,
+                _ => StatusCode::BAD_GATEWAY,
+            };
+            api_error(status, err.code, err.message)
+        }
+    }
+}
+
+async fn api_session_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((session_id, tab_id)): Path<(String, String)>,
+) -> Response {
+    if let Err(response) = api_authorized(&state, &headers) {
+        return response;
+    }
+    let key = match api_session_key(&session_id, &tab_id) {
+        Ok(key) => key,
+        Err(response) => return response,
+    };
+    match state.sessions.get(&key) {
+        Some(session) => Json(session.info()).into_response(),
+        None => api_error(StatusCode::NOT_FOUND, "not_found", "Session not found."),
+    }
+}
+
+async fn api_delete_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((session_id, tab_id)): Path<(String, String)>,
+) -> Response {
+    if let Err(response) = api_authorized(&state, &headers) {
+        return response;
+    }
+    let key = match api_session_key(&session_id, &tab_id) {
+        Ok(key) => key,
+        Err(response) => return response,
+    };
+    if state.sessions.close_session(&key, "Closed by API.").await {
+        Json(json!({"ok": true})).into_response()
+    } else {
+        api_error(StatusCode::NOT_FOUND, "not_found", "Session not found.")
+    }
+}
+
+async fn api_input(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((session_id, tab_id)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(response) = api_authorized(&state, &headers) {
+        return response;
+    }
+    let key = match api_session_key(&session_id, &tab_id) {
+        Ok(key) => key,
+        Err(response) => return response,
+    };
+    let data = as_str(body.get("data"), "");
+    if data.is_empty() {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "data is required.",
+        );
+    }
+    if state
+        .sessions
+        .input(&key, Bytes::from(data.to_string()))
+        .await
+    {
+        Json(json!({"ok": true})).into_response()
+    } else {
+        api_error(
+            StatusCode::NOT_FOUND,
+            "session_closed",
+            "Session is not available.",
+        )
+    }
+}
+
+async fn api_resize(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((session_id, tab_id)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(response) = api_authorized(&state, &headers) {
+        return response;
+    }
+    let key = match api_session_key(&session_id, &tab_id) {
+        Ok(key) => key,
+        Err(response) => return response,
+    };
+    let cols = as_u64(body.get("cols"), 0).min(1000) as u32;
+    let rows = as_u64(body.get("rows"), 0).min(1000) as u32;
+    if cols == 0 || rows == 0 {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "cols and rows are required.",
+        );
+    }
+    state.sessions.resize(&key, cols, rows).await;
+    Json(json!({"ok": true, "cols": cols, "rows": rows})).into_response()
+}
+
+async fn api_interrupt(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((session_id, tab_id)): Path<(String, String)>,
+) -> Response {
+    if let Err(response) = api_authorized(&state, &headers) {
+        return response;
+    }
+    let key = match api_session_key(&session_id, &tab_id) {
+        Ok(key) => key,
+        Err(response) => return response,
+    };
+    let result = state.sessions.interrupt(&key).await;
+    Json(json!({"status": format!("{result:?}").to_lowercase()})).into_response()
+}
+
+async fn api_output(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((session_id, tab_id)): Path<(String, String)>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    if let Err(response) = api_authorized(&state, &headers) {
+        return response;
+    }
+    let key = match api_session_key(&session_id, &tab_id) {
+        Ok(key) => key,
+        Err(response) => return response,
+    };
+    let Some(session) = state.sessions.get(&key) else {
+        return api_error(StatusCode::NOT_FOUND, "not_found", "Session not found.");
+    };
+    let offset = params
+        .get("offset")
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0);
+    let (next_offset, data, reset) = session.output_since(offset);
+    Json(json!({
+        "session_id": session_id,
+        "tab_id": tab_id,
+        "stream": session.stream_id,
+        "offset": offset,
+        "next_offset": next_offset,
+        "reset": reset,
+        "data": base64::engine::general_purpose::STANDARD.encode(data),
+    }))
+    .into_response()
+}
+
+async fn api_capture(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((session_id, tab_id)): Path<(String, String)>,
+) -> Response {
+    if let Err(response) = api_authorized(&state, &headers) {
+        return response;
+    }
+    let key = match api_session_key(&session_id, &tab_id) {
+        Ok(key) => key,
+        Err(response) => return response,
+    };
+    let Some(session) = state.sessions.get(&key) else {
+        return api_error(StatusCode::NOT_FOUND, "not_found", "Session not found.");
+    };
+    match session.capture_snapshot() {
+        Some(snapshot) => Json(snapshot).into_response(),
+        None => api_error(
+            StatusCode::CONFLICT,
+            "capture_disabled",
+            "Terminal capture is not enabled for this session.",
+        ),
+    }
+}
+
+async fn api_wait(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((session_id, tab_id)): Path<(String, String)>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    if let Err(response) = api_authorized(&state, &headers) {
+        return response;
+    }
+    let key = match api_session_key(&session_id, &tab_id) {
+        Ok(key) => key,
+        Err(response) => return response,
+    };
+    let Some(session) = state.sessions.get(&key) else {
+        return api_error(StatusCode::NOT_FOUND, "not_found", "Session not found.");
+    };
+    let timeout_ms = params
+        .get("timeout_ms")
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(30_000)
+        .min(600_000);
+    let closed = session.wait_closed(Duration::from_millis(timeout_ms)).await;
+    Json(json!({"closed": closed, "session_id": session_id, "tab_id": tab_id})).into_response()
 }
 
 async fn serve_shell(Extension(nonce): Extension<CspNonce>) -> Response {
@@ -520,6 +839,7 @@ pub fn on_connect(socket: SocketRef, state: AppState) {
                 password: Zeroizing::new(password),
                 cols,
                 rows,
+                capture: state.config.capture_sessions,
             };
             match state.sessions.connect(&socket, request).await {
                 Ok(session) => {

@@ -34,8 +34,11 @@ torrus serve --log-file /var/log/torrus.log
 
 ## What is implemented
 
-- Web terminal over Socket.IO with the existing xterm.js client.
+- Web terminal over Socket.IO with the existing xterm.js client, plus WebGL
+  rendering, programming ligatures and inline SIXEL/iTerm images when the
+  browser supports them.
 - Multiple tabs, clone, resize, interrupt (Ctrl+C priority over queued input).
+- Multiple clients attach to one server-owned session and all receive output.
 - Server-owned sessions: browser reload/reconnect replays only the bytes the
   terminal has not drawn, using `(stream, offset)` resume tokens.
 - tmux persistence when the remote host has tmux (`TORRUS_TMUX=off` disables).
@@ -43,6 +46,10 @@ torrus serve --log-file /var/log/torrus.log
   upload, delete, rename, mkdir, mkdir -p, chmod, chown, account maps.
 - Resumable chunked uploads with byte-range accounting, duplicate-window
   tolerance, hidden staging files and atomic publish.
+- Outbound SSH auth with password, SSH agent, private key files and OpenSSH
+  certificates (`TORRUS_SSH_IDENTITY`, `TORRUS_SSH_AGENT`).
+- Server-side terminal capture (vt100 state) and a bearer-token agent API for
+  create, input, output, resize, interrupt, capture, wait and delete.
 - Trust-on-first-use host keys, strict mode, hashed/wildcard `known_hosts`,
   and host-key-change detection.
 - Private/loopback/link-local/CGNAT/metadata target blocking, resolved once and
@@ -58,6 +65,11 @@ LDAP/ldapgate, the admin console, and the command/SFTP audit store are not part
 of this build. `--ldap-config` and `TORRUS_LDAP_CONFIG` fail closed with a clear
 message rather than silently serving unauthenticated terminals. Those features
 are intentionally left for the separate LDAP plan.
+
+Also still ahead: session survival across a Torrus process restart (tmux keeps
+the remote shell, but the registry does not survive), `~/.ssh/config` parsing,
+ProxyJump/ProxyCommand, port forwarding, per-user quotas, and HA session
+migration.
 
 ## Architecture
 
@@ -136,6 +148,37 @@ duplicate window, bulk ZIP, and security headers. It requires `node`, `curl`
 and `nc`. The frontend's `node_modules` must be installed (it reuses its
 `socket.io-client`).
 
+## Agent API
+
+Set `TORRUS_API_TOKEN` to enable a JSON API under `/api/v1`. Without the token
+the routes return 404. Every request needs `Authorization: Bearer <token>`.
+
+```bash
+export TORRUS_API_TOKEN=change-me
+
+curl -s http://127.0.0.1:8080/api/v1/sessions \
+  -H "Authorization: Bearer $TORRUS_API_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"host":"example.com","port":22,"username":"alice","password":"...","cols":120,"rows":40,"capture":true}'
+```
+
+That returns `session_id`, `tab_id` and `stream_id`. Then:
+
+```bash
+BASE=http://127.0.0.1:8080/api/v1/sessions/$SESSION/$TAB
+curl -s $BASE/output?offset=0 -H "Authorization: Bearer $TORRUS_API_TOKEN"
+curl -s $BASE -H "Authorization: Bearer $TORRUS_API_TOKEN"
+curl -s $BASE/capture -H "Authorization: Bearer $TORRUS_API_TOKEN"
+curl -s $BASE/input -H "Authorization: Bearer $TORRUS_API_TOKEN" \
+  -H 'Content-Type: application/json' -d '{"data":"ls -la\r"}'
+curl -s $BASE/wait?timeout_ms=30000 -X POST -H "Authorization: Bearer $TORRUS_API_TOKEN"
+curl -s -X DELETE $BASE -H "Authorization: Bearer $TORRUS_API_TOKEN"
+```
+
+`output` returns base64 bytes plus `next_offset`/`reset`; poll with the offset.
+`capture` is a plain-text screen + cursor snapshot. `capture` is true by default
+for API sessions. Browser sessions capture when `TORRUS_CAPTURE=true`.
+
 ## Configuration
 
 All Python environment variables that affect the backend are honoured, plus:
@@ -148,6 +191,10 @@ All Python environment variables that affect the backend are honoured, plus:
 | `TORRUS_IDLE_TIMEOUT` | `14400` | Seconds before a detached, silent session is reaped. |
 | `TORRUS_KEEPALIVE_INTERVAL` | `30` | SSH keepalive seconds. |
 | `TORRUS_TMUX` | `auto` | `off` disables remote tmux persistence. |
+| `TORRUS_SSH_AGENT` | `true` | Try the local SSH agent for outbound auth. |
+| `TORRUS_SSH_IDENTITY` | `~/.ssh/id_ed25519,id_ecdsa,id_rsa` | Key files tried after password/agent. |
+| `TORRUS_API_TOKEN` | *(empty)* | Enable the bearer-token agent API. |
+| `TORRUS_CAPTURE` | `false` | Maintain vt100 state for browser sessions. |
 | `TORRUS_SSH_HOST_KEY_POLICY` | `accept-new` | `strict` also refuses unknown hosts. |
 | `TORRUS_SSH_KNOWN_HOSTS` | XDG state | TOFU store; system `known_hosts` is also read. |
 | `TORRUS_ALLOW_PRIVATE_HOSTS` | `false` | Allow LAN/loopback/CGNAT targets. |
