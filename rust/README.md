@@ -97,15 +97,16 @@ Against local terminals (different layer — see the caveat below):
 
 | Metric | Torrus | Ghostty 1.4 | Rex 1.0.1 |
 |---|---:|---:|---:|
-| Idle RSS | **4.9 MiB** | 120.7 MiB (app) | 45.1 MiB (server) |
-| Peak RSS, 256 MiB stream | **10.2 MiB** | 172.9 MiB | 116.4 MiB |
-| 256 MiB output ingestion | **316–322 MiB/s** | 211–215 MiB/s (includes render) | 353–371 MiB/s |
-| Startup | **11 ms** | 228–237 ms warm | 57 ms |
+| Idle RSS | **4.9 MiB** (server) | 130.5 MiB (app + login) | 226.3 MiB (app + server) |
+| Peak RSS, 256 MiB stream | **10.2 MiB** (server) | 172.9 MiB (app) | 358.6 MiB (app + server) |
+| 256 MiB output ingestion | **316–322 MiB/s** (server/WebSocket, no xterm) | 211–215 MiB/s (full render) | 247.8 MiB/s (app attached) |
+| Startup | **11 ms** | 228–237 ms warm | 57 ms (server) |
 | Footprint | **11 MB binary** | 67 MB app | 114 MB app |
 
 Torrus's number is the server/SSH/WebSocket path with a draining Socket.IO
-client, not xterm.js rendering. Ghostty is a local GPU terminal and Rex was
-measured as a server without its GUI client. See
+client, not xterm.js rendering. Ghostty and Rex include their GUI rendering;
+Rex was measured both headless (353–371 MiB/s, 116.4 MiB peak) and with its app
+attached (247.8 MiB/s, 358.6 MiB peak). See
 [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the exact commands and caveats.
 
 The echo test measures the full path: browser-style Socket.IO input → SSH →
