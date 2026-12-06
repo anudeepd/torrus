@@ -8,16 +8,19 @@ use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Extension, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
 use bytes::Bytes;
+use futures_util::StreamExt as _;
 use include_dir::{Dir, include_dir};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use socketioxide::extract::{AckSender, Data, SocketRef};
 use socketioxide::layer::SocketIoLayer;
+use tokio_stream::wrappers::BroadcastStream;
 use tokio_util::io::ReaderStream;
 use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::compression::CompressionLayer;
@@ -116,6 +119,7 @@ pub fn router(state: AppState, io_layer: SocketIoLayer) -> Router {
 
     let api = Router::new()
         .route("/sessions", get(api_list_sessions).post(api_create_session))
+        .route("/events", get(api_events))
         .route(
             "/sessions/{session_id}/{tab_id}",
             get(api_session_status).delete(api_delete_session),
@@ -394,6 +398,49 @@ fn api_session_key(session_id: &str, tab_id: &str) -> Result<SessionKey, Respons
             "Invalid session or tab ID.",
         )
     })
+}
+
+async fn api_events(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let Some(expected) = state.config.api_token.as_deref() else {
+        return api_error(StatusCode::NOT_FOUND, "not_found", "Not found.");
+    };
+    let header_ok = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            constant_time_eq(value.as_bytes(), format!("Bearer {expected}").as_bytes())
+        });
+    let query_ok = params
+        .get("token")
+        .is_some_and(|value| constant_time_eq(value.as_bytes(), expected.as_bytes()));
+    if !header_ok && !query_ok {
+        return api_error(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "A valid bearer token is required.",
+        );
+    }
+    let stream = BroadcastStream::new(state.sessions.subscribe_events()).map(|item| match item {
+        Ok(event) => {
+            let event_name = event.kind;
+            match Event::default().event(event_name).json_data(event) {
+                Ok(event) => Ok::<Event, std::convert::Infallible>(event),
+                Err(err) => Ok::<Event, std::convert::Infallible>(
+                    Event::default().event("error").data(err.to_string()),
+                ),
+            }
+        }
+        Err(err) => Ok::<Event, std::convert::Infallible>(
+            Event::default().event("error").data(err.to_string()),
+        ),
+    });
+    Sse::new(stream)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+        .into_response()
 }
 
 async fn api_list_sessions(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -735,7 +782,7 @@ async fn security_headers(mut request: Request, next: Next) -> Response {
     let headers = response.headers_mut();
     let style_src = format!("style-src 'self' 'nonce-{nonce}'");
     let csp = format!(
-        "default-src 'self'; connect-src 'self'; script-src 'self'; {style_src}; \
+        "default-src 'self'; connect-src 'self'; script-src 'self' 'wasm-unsafe-eval'; {style_src}; \
          img-src 'self' data:; font-src 'self' data:; manifest-src 'self'; \
          frame-ancestors 'none'; form-action 'self'; base-uri 'self'; object-src 'none'"
     );

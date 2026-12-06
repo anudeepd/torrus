@@ -49,7 +49,7 @@ off Paramiko's thread pool and the per-chunk `bytearray` copy.
 
 | Structure | Bound |
 |---|---|
-| Replay ring | 10 KiB (`TORRUS_REPLAY_BYTES`) |
+| Replay ring | 64 KiB (`TORRUS_REPLAY_BYTES`) |
 | Input queue | 1 MiB (`TORRUS_INPUT_QUEUE_BYTES`), 32 KiB chunks |
 | SSH channel message buffer | 128 messages × up to 64 KiB, drained by the reader |
 | Socket.IO outbound buffer | 128 packets; a slow client is disconnected and resumes from its offset |
@@ -73,7 +73,7 @@ cargo bench -p torrus --bench buffers
 
 The replay append cost is a retained-byte counter and a bounded trim check,
 not copying: the chunk is kept as a `Bytes` reference and only sliced when it
-falls out of the 10 KiB window.
+falls out of the 64 KiB window.
 
 ## Why the shape is different
 

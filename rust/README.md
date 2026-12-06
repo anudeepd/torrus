@@ -49,7 +49,8 @@ torrus serve --log-file /var/log/torrus.log
 - Outbound SSH auth with password, SSH agent, private key files and OpenSSH
   certificates (`TORRUS_SSH_IDENTITY`, `TORRUS_SSH_AGENT`).
 - Server-side terminal capture (vt100 state) and a bearer-token agent API for
-  create, input, output, resize, interrupt, capture, wait and delete.
+  create, input, output, resize, interrupt, capture, wait and delete, plus a
+  lifecycle SSE stream (`/api/v1/events`).
 - Trust-on-first-use host keys, strict mode, hashed/wildcard `known_hosts`,
   and host-key-change detection.
 - Private/loopback/link-local/CGNAT/metadata target blocking, resolved once and
@@ -83,7 +84,7 @@ SessionManager               one async read task + one write task per tab
 SftpManager                  per-tab subsystem channel, multiplexed requests
 UploadStore                  byte-range accounting + HTTP streaming
 HostKeyStore                 TOFU + OpenSSH known_hosts compatibility
-OutputRing                   zero-copy Bytes replay window (10 KiB/session)
+OutputRing                   zero-copy Bytes replay window (64 KiB/session)
 ```
 
 There is no thread per session. An idle terminal is a parked read future and a
@@ -143,11 +144,23 @@ runs the same Socket.IO client the browser uses:
 rust/scripts/e2e.sh
 ```
 
-It covers the wire protocol, terminal echo/resize/interrupt/resume, host-key
-pinning and mismatch, SFTP listing/download/mutations, resumable uploads with a
-duplicate window, bulk ZIP, and security headers. It requires `node`, `curl`
-and `nc`. The frontend's `node_modules` must be installed (it reuses its
-`socket.io-client`).
+It covers the wire protocol, multi-client attach, terminal echo/resize/
+interrupt/resume, host-key pinning and mismatch, SSH key auth, the agent API,
+SFTP listing/download/mutations, resumable uploads with a duplicate window,
+bulk ZIP, and security headers. It requires `node`, `curl` and `nc`. The
+frontend's `node_modules` must be installed (it reuses its `socket.io-client`).
+
+For a real browser run, install Playwright once and use the confirmation script:
+
+```bash
+npm install --no-save playwright
+SCREENSHOT_DIR=docs node scripts/browser-confirm.mjs http://127.0.0.1:18110 12340
+```
+
+It fills the actual React form, connects with a password and a second context
+with a blank password (SSH key auth), waits for binary terminal output, checks
+for page/console errors, and writes screenshots. `docs/browser-password.png`
+and `docs/browser-keyauth.png` are from that run.
 
 ## Agent API
 
@@ -174,6 +187,10 @@ curl -s $BASE/input -H "Authorization: Bearer $TORRUS_API_TOKEN" \
   -H 'Content-Type: application/json' -d '{"data":"ls -la\r"}'
 curl -s $BASE/wait?timeout_ms=30000 -X POST -H "Authorization: Bearer $TORRUS_API_TOKEN"
 curl -s -X DELETE $BASE -H "Authorization: Bearer $TORRUS_API_TOKEN"
+
+# Server-sent lifecycle events (opened/closed). EventSource cannot set headers,
+# so this one endpoint also accepts ?token=; prefer the header when possible.
+curl -N "http://127.0.0.1:8080/api/v1/events?token=$TORRUS_API_TOKEN"
 ```
 
 `output` returns base64 bytes plus `next_offset`/`reset`; poll with the offset.
@@ -187,7 +204,7 @@ All Python environment variables that affect the backend are honoured, plus:
 | Variable | Default | Purpose |
 |---|---|---|
 | `TORRUS_MAX_SSH_SESSIONS` | `1024` | Live shells per process. |
-| `TORRUS_REPLAY_BYTES` | `10240` | Per-session replay window. |
+| `TORRUS_REPLAY_BYTES` | `65536` | Per-session replay window. |
 | `TORRUS_INPUT_QUEUE_BYTES` | `1048576` | Per-session input backpressure bound. |
 | `TORRUS_IDLE_TIMEOUT` | `14400` | Seconds before a detached, silent session is reaped. |
 | `TORRUS_KEEPALIVE_INTERVAL` | `30` | SSH keepalive seconds. |
@@ -218,7 +235,7 @@ connection. Scale horizontally with:
 3. A shared or per-node known_hosts volume; it is only read/written during
    connection setup.
 4. Per-node limits sized to RAM: the budget is roughly
-   `10 KiB replay + up to 1 MiB input + 128 SSH channel messages` per active
+   `64 KiB replay + up to 1 MiB input + 128 SSH channel messages` per active
    shell, plus one SFTP channel and one upload handle per active transfer.
 
 There is no global mutable session registry, so adding nodes is linear; nothing
