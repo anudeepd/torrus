@@ -26,15 +26,19 @@ pub async fn resolve_target(
             tracing::debug!(host, %err, "target resolution failed");
             SshFailure::unreachable()
         })?;
-        let mut out: Vec<SocketAddr> = Vec::new();
-        for addr in resolved {
-            if !out.contains(&addr) {
-                out.push(addr);
-            }
-        }
-        out
+        dedupe_addrs(resolved)
     };
     validate_addrs(addrs, allow_private)
+}
+
+fn dedupe_addrs(addrs: impl IntoIterator<Item = SocketAddr>) -> Vec<SocketAddr> {
+    let mut out: Vec<SocketAddr> = Vec::new();
+    for addr in addrs {
+        if !out.contains(&addr) {
+            out.push(addr);
+        }
+    }
+    out
 }
 
 fn validate_addrs(
@@ -104,6 +108,12 @@ mod tests {
         );
         let v6 = resolve_target("::1", 22, true).await.unwrap();
         assert!(matches!(v6[0], SocketAddr::V6(_)));
+    }
+
+    #[test]
+    fn duplicate_addresses_are_removed() {
+        let addr: SocketAddr = "1.1.1.1:22".parse().unwrap();
+        assert_eq!(dedupe_addrs(vec![addr, addr]), vec![addr]);
     }
 
     #[test]

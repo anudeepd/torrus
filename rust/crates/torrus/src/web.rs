@@ -222,6 +222,25 @@ async fn upload_init(
     state.uploads.init(Query(params), Json(value)).await
 }
 
+fn sse_json_event<T: serde::Serialize>(name: &'static str, data: T) -> Event {
+    match Event::default().event(name).json_data(data) {
+        Ok(event) => event,
+        Err(err) => Event::default().event("error").data(err.to_string()),
+    }
+}
+
+fn sse_event(
+    item: Result<
+        crate::session::SessionEvent,
+        tokio_stream::wrappers::errors::BroadcastStreamRecvError,
+    >,
+) -> Event {
+    match item {
+        Ok(event) => sse_json_event(event.kind, event),
+        Err(err) => Event::default().event("error").data(err.to_string()),
+    }
+}
+
 async fn upload_status(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -327,14 +346,11 @@ async fn sftp_bulk_download(
             "Session is not available.",
         );
     }
-    let items = match state.sftp.prepare_bulk(&body.tab_id, &body.paths).await {
-        Ok(items) => items,
+    let (tab, items) = match state.sftp.prepare_bulk(&body.tab_id, &body.paths).await {
+        Ok(value) => value,
         Err(err) => return sftp_http_error(err),
     };
-    let zip = match state.sftp.stream_zip(&body.tab_id, items).await {
-        Ok(body) => body,
-        Err(err) => return sftp_http_error(err),
-    };
+    let zip = state.sftp.stream_zip(&tab, items);
     let name = format!("torrus-bulk-{}.zip", unix_now());
     Response::builder()
         .status(StatusCode::OK)
@@ -412,20 +428,8 @@ async fn api_events(
             "A valid bearer token is required.",
         );
     }
-    let stream = BroadcastStream::new(state.sessions.subscribe_events()).map(|item| match item {
-        Ok(event) => {
-            let event_name = event.kind;
-            match Event::default().event(event_name).json_data(event) {
-                Ok(event) => Ok::<Event, std::convert::Infallible>(event),
-                Err(err) => Ok::<Event, std::convert::Infallible>(
-                    Event::default().event("error").data(err.to_string()),
-                ),
-            }
-        }
-        Err(err) => Ok::<Event, std::convert::Infallible>(
-            Event::default().event("error").data(err.to_string()),
-        ),
-    });
+    let stream = BroadcastStream::new(state.sessions.subscribe_events())
+        .map(|item| Ok::<Event, std::convert::Infallible>(sse_event(item)));
     Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
         .into_response()
@@ -764,11 +768,10 @@ async fn security_headers(mut request: Request, next: Next) -> Response {
          img-src 'self' data:; font-src 'self' data:; manifest-src 'self'; \
          frame-ancestors 'none'; form-action 'self'; base-uri 'self'; object-src 'none'"
     );
-    if let Ok(value) = HeaderValue::from_str(&csp) {
-        headers
-            .entry(header::CONTENT_SECURITY_POLICY)
-            .or_insert(value);
-    }
+    let value = HeaderValue::from_str(&csp).expect("valid CSP header");
+    headers
+        .entry(header::CONTENT_SECURITY_POLICY)
+        .or_insert(value);
     headers
         .entry(HeaderName::from_static("x-frame-options"))
         .or_insert(HeaderValue::from_static("DENY"));
@@ -1378,23 +1381,14 @@ pub fn on_connect(socket: SocketRef, state: AppState) {
     socket.on("sftp:accounts", {
         let state = state.clone();
         async move |socket: SocketRef, Data::<Value>(data)| {
-            let Some((_session_id, tab_id, _tab)) = require_tab(&state, &socket, &data, None) else {
+            let Some((_session_id, tab_id, tab)) = require_tab(&state, &socket, &data, None) else {
                 return;
             };
-            match state.sftp.accounts(&tab_id).await {
-                Ok((users, groups)) => {
-                    let _ = socket.emit(
-                        "sftp:accounts:result",
-                        &json!({"tab_id": tab_id, "ok": true, "users": users, "groups": groups}),
-                    );
-                }
-                Err(err) => {
-                    let _ = socket.emit(
-                        "sftp:accounts:result",
-                        &json!({"tab_id": tab_id, "ok": false, "code": err.code, "message": err.message}),
-                    );
-                }
-            }
+            let (users, groups) = state.sftp.accounts(&tab).await;
+            let _ = socket.emit(
+                "sftp:accounts:result",
+                &json!({"tab_id": tab_id, "ok": true, "users": users, "groups": groups}),
+            );
         }
     });
 
@@ -1498,6 +1492,26 @@ mod tests {
             }
         }
         assert!(limiter.allow("new-key"));
+    }
+
+    #[test]
+    fn sse_events_cover_serialization_and_lag_fallbacks() {
+        let mut invalid = std::collections::BTreeMap::new();
+        invalid.insert((1u8, 2u8), 3u8);
+        let event = sse_json_event("session", invalid);
+        assert!(format!("{event:?}").contains("error"));
+        let lagged = sse_event(Err(
+            tokio_stream::wrappers::errors::BroadcastStreamRecvError::Lagged(3),
+        ));
+        assert!(format!("{lagged:?}").contains("error"));
+        let opened = sse_event(Ok(crate::session::SessionEvent {
+            kind: "opened",
+            session_id: "s".to_string(),
+            tab_id: "t".to_string(),
+            stream_id: "stream".to_string(),
+            at: 1,
+        }));
+        assert!(format!("{opened:?}").contains("opened"));
     }
 
     #[test]
@@ -1854,6 +1868,12 @@ mod tests {
             StatusCode::UNAUTHORIZED
         );
 
+        assert_eq!(
+            api_delete_session(State(state.clone()), token_headers(), bad_key())
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
         assert_eq!(
             api_input(
                 State(state.clone()),

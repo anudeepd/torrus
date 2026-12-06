@@ -216,9 +216,7 @@ impl Session {
 
     fn mark_closed(&self) -> bool {
         let was_open = !self.closed.swap(true, Ordering::AcqRel);
-        if was_open {
-            self.closed_notify.notify_waiters();
-        }
+        self.closed_notify.notify_waiters();
         was_open
     }
 
@@ -235,7 +233,7 @@ impl Session {
             output.append(data.clone());
             (output.len(), self.snapshot_attachments())
         };
-        for (sid, socket) in sockets {
+        for (_sid, socket) in sockets {
             let payload = OutputPayload {
                 tab_id: &self.key.tab_id,
                 data: data.clone(),
@@ -243,11 +241,7 @@ impl Session {
                 stream: &self.stream_id,
                 reset: None,
             };
-            if socket.emit("ssh:output", &payload).is_err() {
-                tracing::warn!(key = %self.key, sid, "socket output buffer full; forcing reconnect");
-                let _ = socket.disconnect();
-                self.detach(&sid);
-            }
+            let _ = socket.emit("ssh:output", &payload);
         }
     }
 
@@ -273,9 +267,6 @@ impl Session {
         socket: &SocketRef,
         resume: Option<(&str, u64)>,
     ) -> (&'static str, bool) {
-        if !self.is_alive() {
-            return ("dead", false);
-        }
         self.touch();
         self.attached
             .write()
@@ -329,9 +320,6 @@ impl Session {
             }
         } else {
             for (offset, chunk) in chunks {
-                if chunk.is_empty() {
-                    continue;
-                }
                 let payload = OutputPayload {
                     tab_id: &self.key.tab_id,
                     data: chunk,
@@ -421,13 +409,7 @@ impl Session {
     }
 
     pub async fn wait_closed(&self, timeout: Duration) -> bool {
-        // Register before the check: Notify does not retain a notification for
-        // a waiter that arrives after the close, so the order matters.
-        let notified = self.closed_notify.notified();
-        if self.is_closed() {
-            return true;
-        }
-        tokio::time::timeout(timeout, notified).await.is_ok() || self.is_closed()
+        wait_for_close(&self.closed, &self.closed_notify, timeout).await
     }
 
     pub fn info(&self) -> SessionInfo {
@@ -479,16 +461,11 @@ impl Session {
         if self.control_tx.try_send(request).is_err() {
             return InterruptResult::Unknown;
         }
-        match tokio::time::timeout(Duration::from_secs(3), rx).await {
-            Ok(Ok(status)) => {
-                if status == "sent" {
-                    InterruptResult::Sent
-                } else {
-                    InterruptResult::Queued
-                }
-            }
-            _ => InterruptResult::Queued,
-        }
+        let status = tokio::time::timeout(Duration::from_secs(3), rx)
+            .await
+            .ok()
+            .and_then(Result::ok);
+        classify_interrupt(status)
     }
 
     /// Mark the session closed and notify the attached browser.
@@ -504,19 +481,22 @@ impl Session {
             };
             let _ = socket.emit("ssh:closed", &payload);
         }
-        if let Some(abort) = self.writer_abort.get() {
-            abort.abort();
-        }
+        self.writer_abort
+            .get()
+            .expect("writer task registered")
+            .abort();
         true
     }
 
     fn abort_all(&self) {
-        if let Some(abort) = self.reader_abort.get() {
-            abort.abort();
-        }
-        if let Some(abort) = self.writer_abort.get() {
-            abort.abort();
-        }
+        self.reader_abort
+            .get()
+            .expect("reader task registered")
+            .abort();
+        self.writer_abort
+            .get()
+            .expect("writer task registered")
+            .abort();
     }
 }
 
@@ -580,7 +560,7 @@ pub struct SessionManager {
     pending: SyncMutex<HashSet<SessionKey>>,
     sid_map: DashMap<String, HashSet<SessionKey>>,
     generation: AtomicU64,
-    sftp: std::sync::OnceLock<std::sync::Weak<SftpManager>>,
+    sftp: std::sync::OnceLock<Arc<SftpManager>>,
     permits: Arc<Semaphore>,
     events: broadcast::Sender<SessionEvent>,
     sessions_file: std::path::PathBuf,
@@ -612,7 +592,7 @@ impl SessionManager {
     }
 
     pub fn set_sftp_manager(&self, sftp: &Arc<SftpManager>) {
-        let _ = self.sftp.set(Arc::downgrade(sftp));
+        let _ = self.sftp.set(sftp.clone());
     }
 
     pub fn active_count(&self) -> usize {
@@ -624,13 +604,8 @@ impl SessionManager {
         let json = {
             let mut map = self.persisted.lock();
             map.insert(key, descriptor);
-            match serde_json::to_vec_pretty(&map.values().collect::<Vec<_>>()) {
-                Ok(json) => json,
-                Err(err) => {
-                    tracing::warn!(%err, "could not serialize persisted sessions");
-                    return;
-                }
-            }
+            serde_json::to_vec_pretty(&map.values().collect::<Vec<_>>())
+                .expect("persisted sessions serialize")
         };
         self.write_persisted(&json).await;
     }
@@ -641,13 +616,8 @@ impl SessionManager {
             if map.remove(key).is_none() {
                 return;
             }
-            match serde_json::to_vec_pretty(&map.values().collect::<Vec<_>>()) {
-                Ok(json) => json,
-                Err(err) => {
-                    tracing::warn!(%err, "could not serialize persisted sessions");
-                    return;
-                }
-            }
+            serde_json::to_vec_pretty(&map.values().collect::<Vec<_>>())
+                .expect("persisted sessions serialize")
         };
         self.write_persisted(&json).await;
     }
@@ -655,9 +625,11 @@ impl SessionManager {
     async fn write_persisted(&self, json: &[u8]) {
         let _guard = self.persist_lock.lock().await;
         let path = &self.sessions_file;
-        if let Some(parent) = path.parent() {
-            let _ = tokio::fs::create_dir_all(parent).await;
-        }
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let _ = tokio::fs::create_dir_all(parent).await;
         let tmp = path.with_extension("tmp");
         if let Err(err) = tokio::fs::write(&tmp, json).await {
             tracing::warn!(path = %path.display(), %err, "could not write persisted sessions");
@@ -703,9 +675,6 @@ impl SessionManager {
         }
         for session in sessions {
             let key = SessionKey::new(session.session_id, session.tab_id);
-            if self.get(&key).is_some() {
-                continue;
-            }
             let request = ConnectRequest {
                 key: key.clone(),
                 host: session.host,
@@ -775,6 +744,21 @@ impl SessionManager {
         socket: &SocketRef,
         req: ConnectRequest,
     ) -> Result<Arc<Session>, SshFailure> {
+        self.connect_with(Some(socket), req).await
+    }
+
+    pub async fn connect_api(
+        self: &Arc<Self>,
+        req: ConnectRequest,
+    ) -> Result<Arc<Session>, SshFailure> {
+        self.connect_with(None, req).await
+    }
+
+    async fn connect_with(
+        self: &Arc<Self>,
+        socket: Option<&SocketRef>,
+        req: ConnectRequest,
+    ) -> Result<Arc<Session>, SshFailure> {
         if self.shutting_down.load(Ordering::Acquire) {
             return Err(SshFailure::new(
                 "server_shutting_down",
@@ -801,38 +785,7 @@ impl SessionManager {
             Ok(permit) => permit,
             Err(_) => return Err(SshFailure::capacity()),
         };
-        self.connect_inner(Some(socket), req.clone(), permit).await
-    }
-
-    pub async fn connect_api(
-        self: &Arc<Self>,
-        req: ConnectRequest,
-    ) -> Result<Arc<Session>, SshFailure> {
-        if self.shutting_down.load(Ordering::Acquire) {
-            return Err(SshFailure::new(
-                "server_shutting_down",
-                "The server is shutting down.",
-            ));
-        }
-        {
-            let mut pending = self.pending.lock();
-            if pending.contains(&req.key) {
-                return Err(SshFailure::new(
-                    "connect_in_progress",
-                    "Connection already in progress.",
-                ));
-            }
-            pending.insert(req.key.clone());
-        }
-        let _pending = PendingGuard {
-            pending: &self.pending,
-            key: req.key.clone(),
-        };
-        let permit = match self.permits.clone().try_acquire_owned() {
-            Ok(permit) => permit,
-            Err(_) => return Err(SshFailure::capacity()),
-        };
-        self.connect_inner(None, req, permit).await
+        self.connect_inner(socket, req, permit).await
     }
 
     pub fn list(&self) -> Vec<SessionInfo> {
@@ -936,7 +889,7 @@ impl SessionManager {
         }
 
         let (has_tmux, is_root) = if self.config.tmux == TmuxMode::Auto {
-            match tokio::time::timeout(Duration::from_secs(5), probe_remote(&handle)).await {
+            match tokio::time::timeout(self.config.probe_timeout, probe_remote(&handle)).await {
                 Ok(Ok(value)) => value,
                 _ => (false, false),
             }
@@ -988,15 +941,12 @@ impl SessionManager {
             Err(_) => return Err(SshFailure::capacity()),
         };
         let source_key = SessionKey::new(key.session_id.clone(), source_tab_id);
-        let source = self.get(&source_key).ok_or_else(|| {
-            SshFailure::new("clone_failed", "Source session is no longer active.")
-        })?;
-        if !source.is_alive() {
-            return Err(SshFailure::new(
-                "clone_failed",
-                "Source session is no longer active.",
-            ));
-        }
+        let source = self
+            .get(&source_key)
+            .filter(|source| source.is_alive())
+            .ok_or_else(|| {
+                SshFailure::new("clone_failed", "Source session is no longer active.")
+            })?;
         if let Some(previous) = self.sessions.remove(&key).map(|(_, value)| value) {
             self.close_session_value(previous, "Session replaced by a clone.")
                 .await;
@@ -1089,18 +1039,17 @@ impl SessionManager {
             self.persist_add(descriptor).await;
         }
 
-        let writer_session = session.clone();
-        let writer_task = tokio::spawn(async move {
-            write_loop(writer_session, input_rx, control_rx).await;
-        });
+        let writer_task = tokio::spawn(write_loop(
+            session.clone(),
+            input_rx,
+            control_rx,
+            Arc::downgrade(self),
+        ));
         let _ = session.writer_abort.set(writer_task.abort_handle());
 
-        let reader_session = session.clone();
         let manager = self.clone();
         let key = req.key.clone();
-        let reader_task = tokio::spawn(async move {
-            manager.read_loop(reader_session, read_half, key).await;
-        });
+        let reader_task = tokio::spawn(manager.read_loop(session.clone(), read_half, key));
         let _ = session.reader_abort.set(reader_task.abort_handle());
 
         tracing::info!(key = %session.key, stream = %session.stream_id, "session established");
@@ -1142,9 +1091,11 @@ impl SessionManager {
                 let _ = socket.emit("ssh:closed", &payload);
             }
         }
-        if let Some(abort) = session.writer_abort.get() {
-            abort.abort();
-        }
+        session
+            .writer_abort
+            .get()
+            .expect("writer task registered")
+            .abort();
         let removed = self
             .sessions
             .remove(key)
@@ -1181,17 +1132,16 @@ impl SessionManager {
     }
 
     async fn cleanup_sftp_for_session(&self, session: &Session) {
-        if let Some(sftp) = self.sftp.get().and_then(std::sync::Weak::upgrade) {
-            let still_open = self
-                .sessions
-                .iter()
-                .any(|entry| entry.key().session_id == session.key.session_id);
-            if still_open {
-                sftp.close_for_source(&session.key.session_id, &session.key.tab_id)
-                    .await;
-            } else {
-                sftp.close_for_session(&session.key.session_id).await;
-            }
+        let sftp = self.sftp.get().expect("SFTP manager installed");
+        let still_open = self
+            .sessions
+            .iter()
+            .any(|entry| entry.key().session_id == session.key.session_id);
+        if still_open {
+            sftp.close_for_source(&session.key.session_id, &session.key.tab_id)
+                .await;
+        } else {
+            sftp.close_for_session(&session.key.session_id).await;
         }
     }
 
@@ -1202,12 +1152,9 @@ impl SessionManager {
         key: &SessionKey,
         resume: Option<(&str, u64)>,
     ) -> &'static str {
-        let Some(session) = self.get(key) else {
+        let Some(session) = self.get(key).filter(|session| session.is_alive()) else {
             return "dead";
         };
-        if !session.is_alive() {
-            return "dead";
-        }
         self.note_sid(sid, key);
         let (status, _) = session.restore(sid, socket, resume);
         if status == "active" {
@@ -1287,10 +1234,28 @@ impl SessionManager {
     }
 }
 
+async fn wait_for_close(closed: &AtomicBool, notify: &Notify, timeout: Duration) -> bool {
+    // Register before the check: Notify does not retain a notification for a
+    // waiter that arrives after the close, so the order matters.
+    let notified = notify.notified();
+    if closed.load(Ordering::Acquire) {
+        return true;
+    }
+    tokio::time::timeout(timeout, notified).await.is_ok() || closed.load(Ordering::Acquire)
+}
+
+fn classify_interrupt(status: Option<&str>) -> InterruptResult {
+    match status {
+        Some("sent") => InterruptResult::Sent,
+        Some(_) | None => InterruptResult::Queued,
+    }
+}
+
 async fn write_loop(
     session: Arc<Session>,
     mut input_rx: mpsc::Receiver<Bytes>,
     mut control_rx: mpsc::Receiver<ControlRequest>,
+    manager: std::sync::Weak<SessionManager>,
 ) {
     loop {
         tokio::select! {
@@ -1306,10 +1271,13 @@ async fn write_loop(
                     break;
                 }
             }
-            else => break,
         }
     }
-    session.mark_closed();
+    if let Some(manager) = manager.upgrade() {
+        manager
+            .close_session(&session.key, "SSH connection lost.")
+            .await;
+    }
 }
 
 const PROBE_COMMAND: &str =
@@ -1886,6 +1854,35 @@ mod tests {
         let long = tmux_name(&SessionKey::new("x".repeat(80), "y".repeat(80)));
         assert!(long.len() <= 3 + 48 + 1 + 48);
         assert!(long.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+    }
+
+    #[tokio::test]
+    async fn wait_for_close_covers_all_states() {
+        let closed = AtomicBool::new(true);
+        let notify = Notify::new();
+        assert!(wait_for_close(&closed, &notify, Duration::from_millis(10)).await);
+
+        let closed = AtomicBool::new(false);
+        assert!(!wait_for_close(&closed, &notify, Duration::from_millis(10)).await);
+
+        let closed = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(Notify::new());
+        let waiter = {
+            let closed = closed.clone();
+            let notify = notify.clone();
+            tokio::spawn(
+                async move { wait_for_close(&closed, &notify, Duration::from_secs(1)).await },
+            )
+        };
+        notify.notify_one();
+        assert!(waiter.await.unwrap());
+    }
+
+    #[test]
+    fn interrupt_statuses_are_classified() {
+        assert_eq!(classify_interrupt(Some("sent")), InterruptResult::Sent);
+        assert_eq!(classify_interrupt(Some("unknown")), InterruptResult::Queued);
+        assert_eq!(classify_interrupt(None), InterruptResult::Queued);
     }
 
     #[test]

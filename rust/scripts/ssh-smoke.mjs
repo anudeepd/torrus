@@ -138,6 +138,18 @@ const main = async () => {
   await reset
   console.log('resume reset ok')
 
+  const farReset = wait2(
+    'ssh:output',
+    p => p.tab_id === tab_id && p.reset === true,
+  )
+  socket2.emit('session:register', {
+    session_id,
+    tab_id,
+    resume: { stream: lastStream, offset: 10_000_000 },
+  })
+  await farReset
+  console.log('resume far-offset reset ok')
+
   socket2.emit('ssh:disconnect', { session_id, tab_id })
   await new Promise(resolve => setTimeout(resolve, 100))
   socket2.emit('ssh:disconnect', { session_id, tab_id })

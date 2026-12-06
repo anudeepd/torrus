@@ -14,13 +14,17 @@ use std::time::Duration;
 use russh::server::{Auth, Msg, Server as _, Session};
 use russh::{Channel, ChannelId};
 use russh_sftp::protocol::{
-    Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, SftpHandle, SftpString, Status,
-    StatusCode, Version,
+    Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, Packet, SftpHandle, SftpString,
+    Status, StatusCode, Version,
 };
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 fn fail(name: &str) -> bool {
     std::env::var_os(name).is_some()
+}
+
+fn env_u64(name: &str) -> Option<u64> {
+    std::env::var(name).ok()?.parse().ok()
 }
 
 #[derive(Clone)]
@@ -56,6 +60,12 @@ impl russh::server::Handler for Conn {
     type Error = russh::Error;
 
     async fn auth_password(&mut self, _user: &str, _password: &str) -> Result<Auth, Self::Error> {
+        if let Some(ms) = env_u64("TORRUS_MOCK_AUTH_DELAY_MS") {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+        }
+        if fail("TORRUS_MOCK_AUTH_ERROR") {
+            return Err(russh::Error::Disconnect);
+        }
         if fail("TORRUS_MOCK_AUTH_FAIL") || fail("TORRUS_MOCK_PASSWORD_FAIL") {
             return Ok(Auth::Reject {
                 proceed_with_methods: None,
@@ -70,6 +80,12 @@ impl russh::server::Handler for Conn {
         _user: &str,
         _key: russh::server::VerifiedPublicKey<'_>,
     ) -> Result<Auth, Self::Error> {
+        if let Some(ms) = env_u64("TORRUS_MOCK_AUTH_DELAY_MS") {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+        }
+        if fail("TORRUS_MOCK_AUTH_ERROR") {
+            return Err(russh::Error::Disconnect);
+        }
         if fail("TORRUS_MOCK_AUTH_FAIL") {
             return Ok(Auth::Reject {
                 proceed_with_methods: None,
@@ -113,6 +129,9 @@ impl russh::server::Handler for Conn {
         self.shells.insert(channel);
         session.channel_success(channel)?;
         session.data(channel, b"mock-shell-ready\r\n".to_vec())?;
+        if fail("TORRUS_MOCK_EMPTY_DATA") {
+            session.data(channel, Vec::new())?;
+        }
         if fail("TORRUS_MOCK_CLOSE_SHELL") {
             session.exit_status_request(channel, 0)?;
             session.eof(channel)?;
@@ -151,10 +170,16 @@ impl russh::server::Handler for Conn {
         data: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        if fail("TORRUS_MOCK_FAIL_EXEC") {
+            session.channel_failure(channel)?;
+            return Ok(());
+        }
         session.channel_success(channel)?;
         self.probes.insert(channel);
         let command = String::from_utf8_lossy(data);
-        if !fail("TORRUS_MOCK_NO_PROBE") {
+        if fail("TORRUS_MOCK_PROBE_BIG") {
+            session.data(channel, vec![b'x'; 5000])?;
+        } else if !fail("TORRUS_MOCK_NO_PROBE") {
             if command.contains("command -v tmux") && fail("TORRUS_MOCK_TMUX") {
                 session.data(channel, b"1\n1000\n".to_vec())?;
             } else if command.contains("id -u") {
@@ -193,6 +218,9 @@ impl russh::server::Handler for Conn {
     ) -> Result<(), Self::Error> {
         if self.probes.contains(&channel) || !self.shells.contains(&channel) {
             return Ok(());
+        }
+        if let Some(ms) = env_u64("TORRUS_MOCK_SLOW_DATA_MS") {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
         }
         if data == [3] {
             session.data(channel, b"^C\r\n".to_vec())?;
@@ -237,6 +265,8 @@ struct SftpSession {
     root: PathBuf,
     handles: HashMap<String, HandleKind>,
     counter: u64,
+    failed_staging_rename: bool,
+    fsyncs: u64,
 }
 
 enum HandleKind {
@@ -256,6 +286,8 @@ impl SftpSession {
             root,
             handles: HashMap::new(),
             counter: 0,
+            failed_staging_rename: false,
+            fsyncs: 0,
         }
     }
 
@@ -308,7 +340,11 @@ impl SftpSession {
 fn attributes(meta: &std::fs::Metadata) -> FileAttributes {
     use std::os::unix::fs::MetadataExt;
     FileAttributes {
-        size: Some(meta.size()),
+        size: if fail("TORRUS_MOCK_NO_STAT_SIZE") {
+            None
+        } else {
+            Some(meta.size())
+        },
         uid: Some(meta.uid()),
         user: None,
         gid: Some(meta.gid()),
@@ -349,7 +385,48 @@ impl russh_sftp::server::Handler for SftpSession {
         _version: u32,
         _extensions: HashMap<String, String>,
     ) -> Result<Version, Self::Error> {
-        Ok(Version::new())
+        let mut version = Version::new();
+        if fail("TORRUS_MOCK_POSIX_RENAME") {
+            version.extensions.insert(
+                russh_sftp::extensions::POSIX_RENAME.to_string(),
+                "1".to_string(),
+            );
+        }
+        if fail("TORRUS_MOCK_FSYNC") {
+            version
+                .extensions
+                .insert(russh_sftp::extensions::FSYNC.to_string(), "1".to_string());
+        }
+        Ok(version)
+    }
+
+    async fn extended(
+        &mut self,
+        id: u32,
+        request: String,
+        data: Vec<u8>,
+    ) -> Result<Packet, Self::Error> {
+        if request == russh_sftp::extensions::FSYNC {
+            self.fsyncs += 1;
+            let fail_at = env_u64("TORRUS_MOCK_FAIL_FSYNC_AFTER");
+            if fail("TORRUS_MOCK_FAIL_FSYNC") || fail_at.is_some_and(|at| self.fsyncs >= at) {
+                return Err(StatusCode::Failure);
+            }
+            return Ok(Packet::Status(ok_status(id)));
+        }
+        if request != russh_sftp::extensions::POSIX_RENAME {
+            return Err(StatusCode::OpUnsupported);
+        }
+        if fail("TORRUS_MOCK_FAIL_POSIX_RENAME") {
+            return Err(StatusCode::Failure);
+        }
+        let mut bytes = bytes::Bytes::from(data);
+        let extension: russh_sftp::extensions::PosixRenameExtension =
+            russh_sftp::de::from_bytes(&mut bytes).map_err(|_| StatusCode::BadMessage)?;
+        let old = self.resolve(extension.oldpath.as_str())?;
+        let new = self.resolve(extension.newpath.as_str())?;
+        std::fs::rename(&old, &new).map_err(|_| StatusCode::Failure)?;
+        Ok(Packet::Status(ok_status(id)))
     }
 
     async fn realpath(&mut self, id: u32, path: SftpString) -> Result<Name, Self::Error> {
@@ -536,6 +613,12 @@ impl russh_sftp::server::Handler for SftpSession {
                 _ => StatusCode::Failure,
             })?;
         let mut entries = Vec::new();
+        if fail("TORRUS_MOCK_DOT_ENTRIES")
+            && let Ok(meta) = std::fs::symlink_metadata(&path)
+        {
+            entries.push((".".to_string(), meta.clone()));
+            entries.push(("..".to_string(), meta));
+        }
         while let Some(entry) = reader.next_entry().await.map_err(|_| StatusCode::Failure)? {
             if let Ok(meta) = std::fs::symlink_metadata(entry.path()) {
                 entries.push((entry.file_name().to_string_lossy().into_owned(), meta));
@@ -612,11 +695,22 @@ impl russh_sftp::server::Handler for SftpSession {
         oldpath: SftpString,
         newpath: SftpString,
     ) -> Result<Status, Self::Error> {
+        if let Some(ms) = env_u64("TORRUS_MOCK_SLOW_RENAME_MS") {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+        }
         if fail("TORRUS_MOCK_FAIL_RENAME") {
             return Err(StatusCode::Failure);
         }
         let old = self.resolve(&oldpath)?;
         let new = self.resolve(&newpath)?;
+        let staging = oldpath.contains("upload-part-");
+        if fail("TORRUS_MOCK_FAIL_STAGING_RENAME") && staging {
+            return Err(StatusCode::Failure);
+        }
+        if fail("TORRUS_MOCK_FAIL_FIRST_STAGING_RENAME") && staging && !self.failed_staging_rename {
+            self.failed_staging_rename = true;
+            return Err(StatusCode::Failure);
+        }
         if fail("TORRUS_MOCK_RENAME_EXISTING_FAIL") && new.exists() {
             return Err(StatusCode::Failure);
         }

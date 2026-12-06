@@ -12,7 +12,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
 use base64::Engine as _;
-use bytes::Bytes;
 use dashmap::DashMap;
 use parking_lot::RwLock;
 use russh_sftp::client::SftpSession;
@@ -25,7 +24,7 @@ use tokio_util::io::ReaderStream;
 use crate::config::Config;
 use crate::error::{SftpError, map_sftp_error};
 use crate::session::{ClientHandler, Session};
-use crate::util::{basename, dedupe_arcname, dirname, join, resolve_remote_path};
+use crate::util::{basename, dedupe_arcname, join, resolve_remote_path};
 
 const STAGING_MARKER: &str = ".upload-part-";
 
@@ -368,7 +367,7 @@ impl SftpManager {
         &self,
         tab_id: &str,
         paths: &[String],
-    ) -> Result<Vec<ZipItem>, SftpError> {
+    ) -> Result<(Arc<SftpTab>, Vec<ZipItem>), SftpError> {
         let tab = self
             .get(tab_id)
             .ok_or_else(|| SftpError::new("PERMISSION_DENIED", "SFTP tab is not available."))?;
@@ -430,23 +429,22 @@ impl SftpManager {
                 ),
             ));
         }
-        Ok(files)
+        drop(_guard);
+        Ok((tab, files))
     }
 
     /// Stream a ZIP archive without buffering it in memory. The reader side is
     /// handed to axum; the writer task reads files from SFTP as the client
     /// consumes the archive.
-    pub async fn stream_zip(&self, tab_id: &str, items: Vec<ZipItem>) -> Result<Body, SftpError> {
-        let tab = self
-            .get(tab_id)
-            .ok_or_else(|| SftpError::new("PERMISSION_DENIED", "SFTP tab is not available."))?;
+    pub fn stream_zip(&self, tab: &Arc<SftpTab>, items: Vec<ZipItem>) -> Body {
+        let tab = tab.clone();
         let (reader, writer) = tokio::io::duplex(256 * 1024);
         tokio::spawn(async move {
             if let Err(err) = write_zip(&tab, items, writer).await {
                 tracing::warn!(tab = %tab.tab_id, error = %err, "bulk zip stream aborted");
             }
         });
-        Ok(Body::from_stream(ReaderStream::new(reader)))
+        Body::from_stream(ReaderStream::new(reader))
     }
 
     pub async fn delete(&self, tab_id: &str, path: &str) -> Result<String, SftpError> {
@@ -584,10 +582,7 @@ impl SftpManager {
         Ok(resolved)
     }
 
-    pub async fn accounts(&self, tab_id: &str) -> Result<(Vec<Account>, Vec<Group>), SftpError> {
-        let tab = self
-            .get(tab_id)
-            .ok_or_else(|| SftpError::new("PERMISSION_DENIED", "SFTP tab is not available."))?;
+    pub async fn accounts(&self, tab: &SftpTab) -> (Vec<Account>, Vec<Group>) {
         let _guard = tab.op_lock.lock().await;
         tab.refreshed.store(0, Ordering::Relaxed);
         tab.refresh_accounts().await;
@@ -611,24 +606,7 @@ impl SftpManager {
             .collect();
         users.sort_by(|a, b| a.name.cmp(&b.name).then(a.uid.cmp(&b.uid)));
         groups.sort_by(|a, b| a.name.cmp(&b.name).then(a.gid.cmp(&b.gid)));
-        Ok((users, groups))
-    }
-
-    pub fn resolve_upload_path(
-        &self,
-        tab_id: &str,
-        remote: &str,
-        expected_session_id: &str,
-    ) -> Result<String, SftpError> {
-        let tab = self
-            .get_checked(tab_id, expected_session_id)
-            .ok_or_else(|| {
-                SftpError::new(
-                    "PERMISSION_DENIED",
-                    "SFTP tab is not available for this session.",
-                )
-            })?;
-        Ok(tab.resolve(remote))
+        (users, groups)
     }
 
     /// Create the staging file used by the chunked uploader and return its
@@ -685,24 +663,6 @@ impl SftpManager {
             .await
             .map_err(|err| map_sftp_error(err, &staging))?;
         Ok((client, file, staging, destination))
-    }
-
-    /// Resolve an upload destination (used before opening a staging file).
-    pub fn upload_paths(
-        &self,
-        tab_id: &str,
-        session_id: &str,
-        remote: &str,
-        upload_id: &str,
-    ) -> Result<(String, String, String), SftpError> {
-        let tab = self
-            .get_checked(tab_id, session_id)
-            .ok_or_else(SftpError::connection_closed)?;
-        let resolved = tab.resolve(remote);
-        let directory = dirname(&resolved);
-        let filename = basename(&resolved);
-        let staging = join(&directory, &staging_name(&filename, upload_id));
-        Ok((resolved, staging, join(&directory, &filename)))
     }
 }
 
@@ -957,9 +917,6 @@ pub fn attachment_disposition(name: &str) -> String {
 /// A small alias used by tests and the upload engine.
 pub type SftpClient = SftpSession;
 
-/// Keep `Bytes` imported for the streaming API surface used by upload.
-const _: fn(Bytes) = |_| {};
-
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
 mod tests {
@@ -1070,15 +1027,6 @@ mod tests {
             "PERMISSION_DENIED"
         );
         assert_eq!(
-            manager
-                .stream_zip("missing", Vec::new())
-                .await
-                .err()
-                .unwrap()
-                .code,
-            "PERMISSION_DENIED"
-        );
-        assert_eq!(
             manager.delete("missing", "x").await.err().unwrap().code,
             "PERMISSION_DENIED"
         );
@@ -1121,26 +1069,6 @@ mod tests {
                 .unwrap()
                 .code,
             "PERMISSION_DENIED"
-        );
-        assert_eq!(
-            manager.accounts("missing").await.err().unwrap().code,
-            "PERMISSION_DENIED"
-        );
-        assert_eq!(
-            manager
-                .resolve_upload_path("missing", "x", "s")
-                .err()
-                .unwrap()
-                .code,
-            "PERMISSION_DENIED"
-        );
-        assert_eq!(
-            manager
-                .upload_paths("missing", "s", "x", "u")
-                .err()
-                .unwrap()
-                .code,
-            "CONNECTION_CLOSED"
         );
         assert_eq!(
             manager

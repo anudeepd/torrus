@@ -14,9 +14,9 @@ use anyhow::Context as _;
 use base64::Engine as _;
 use hmac::{Hmac, Mac};
 use russh::keys::PublicKeyOrCertificate;
-use russh::keys::{HashAlg, PublicKey};
 #[cfg(test)]
 use russh::keys::ssh_key;
+use russh::keys::{HashAlg, PublicKey};
 use sha1::Sha1;
 use tokio::io::AsyncWriteExt as _;
 
@@ -212,11 +212,15 @@ fn system_known_hosts() -> Vec<PathBuf> {
         PathBuf::from("/etc/ssh/ssh_known_hosts"),
         PathBuf::from("/etc/ssh/ssh_known_hosts2"),
     ];
-    if let Some(home) = std::env::var_os("HOME") {
-        let ssh = PathBuf::from(home).join(".ssh");
-        paths.push(ssh.join("known_hosts"));
-        paths.push(ssh.join("known_hosts2"));
-    }
+    paths.extend(
+        std::env::var_os("HOME")
+            .map(|home| {
+                let ssh = PathBuf::from(home).join(".ssh");
+                vec![ssh.join("known_hosts"), ssh.join("known_hosts2")]
+            })
+            .into_iter()
+            .flatten(),
+    );
     paths
 }
 
@@ -562,8 +566,7 @@ example.com ssh-ed25519 AAAA
     fn certificate_public_keys_are_extracted() {
         use rand010::SeedableRng as _;
         let mut rng = rand010::rngs::StdRng::try_from_rng(&mut rand010::rngs::SysRng).unwrap();
-        let private =
-            ssh_key::PrivateKey::random(&mut rng, ssh_key::Algorithm::Ed25519).unwrap();
+        let private = ssh_key::PrivateKey::random(&mut rng, ssh_key::Algorithm::Ed25519).unwrap();
         let mut builder = ssh_key::certificate::Builder::new(
             [0u8; 16],
             private.public_key().key_data().clone(),
@@ -574,7 +577,10 @@ example.com ssh-ed25519 AAAA
         builder.valid_principal("user").unwrap();
         let cert = builder.sign(&private).unwrap();
         let key = PublicKeyOrCertificate::Certificate(cert);
-        assert_eq!(public_key_of(&key).algorithm(), private.public_key().algorithm());
+        assert_eq!(
+            public_key_of(&key).algorithm(),
+            private.public_key().algorithm()
+        );
     }
 
     #[tokio::test]
