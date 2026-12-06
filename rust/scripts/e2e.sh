@@ -345,9 +345,25 @@ start_mock "$SSH_PORT_B" "$ROOT"
 node "$RUST_DIR/scripts/edge-smoke.mjs" "http://127.0.0.1:$WEB_PORT" "$SSH_PORT_B" session
 stop_mock "$SSH_PORT_B"
 
-start_mock_env "$SSH_PORT_B" "$ROOT" TORRUS_MOCK_DOT_ENTRIES=1
+start_mock "$SSH_PORT_B" "$ROOT"
+node "$RUST_DIR/scripts/edge-smoke.mjs" "http://127.0.0.1:$WEB_PORT" "$SSH_PORT_B" sftp-reopen
+stop_mock "$SSH_PORT_B"
+
+start_mock "$SSH_PORT_B" "$ROOT"
 node "$RUST_DIR/scripts/edge-smoke.mjs" "http://127.0.0.1:$WEB_PORT" "$SSH_PORT_B" bulk
 stop_mock "$SSH_PORT_B"
+
+start_mock_env "$SSH_PORT_B" "$ROOT" TORRUS_MOCK_NO_STAT_SIZE=1
+node "$RUST_DIR/scripts/edge-smoke.mjs" "http://127.0.0.1:$WEB_PORT" "$SSH_PORT_B" listing-no-size
+stop_mock "$SSH_PORT_B"
+
+start_mock_env "$SSH_PORT_A" "$ROOT" TORRUS_MOCK_SLOW_DATA_MS=1000
+node "$RUST_DIR/scripts/edge-smoke.mjs" "http://127.0.0.1:$WEB_PORT" "$SSH_PORT_A" stall
+stop_mock "$SSH_PORT_A"
+
+start_mock_env "$SSH_PORT_A" "$ROOT" TORRUS_MOCK_DISCONNECT_ON_DATA=1
+node "$RUST_DIR/scripts/edge-smoke.mjs" "http://127.0.0.1:$WEB_PORT" "$SSH_PORT_A" drop-data
+stop_mock "$SSH_PORT_A"
 
 BULK_LIMIT_PORT=$((WEB_PORT + 60))
 start_alt_torrus "$BULK_LIMIT_PORT" TORRUS_BULK_ZIP_MAX_BYTES=1024
@@ -361,6 +377,8 @@ start_mock_env "$SSH_PORT_A" "$ROOT" TORRUS_MOCK_SLOW_RENAME_MS=2000
 node "$RUST_DIR/scripts/edge-smoke.mjs" "http://127.0.0.1:$WEB_PORT" "$SSH_PORT_A" upload
 node "$RUST_DIR/scripts/edge-smoke.mjs" "http://127.0.0.1:$WEB_PORT" "$SSH_PORT_A" upload-body-error
 node "$RUST_DIR/scripts/edge-smoke.mjs" "http://127.0.0.1:$WEB_PORT" "$SSH_PORT_A" upload-slow-body
+node "$RUST_DIR/scripts/edge-smoke.mjs" "http://127.0.0.1:$WEB_PORT" "$SSH_PORT_A" upload-params
+node "$RUST_DIR/scripts/edge-smoke.mjs" "http://127.0.0.1:$WEB_PORT" "$SSH_PORT_A" upload-cancel-race
 stop_mock "$SSH_PORT_A"
 
 start_mock_env "$SSH_PORT_A" "$ROOT" TORRUS_MOCK_FSYNC=1 TORRUS_MOCK_FAIL_FSYNC_AFTER=2
@@ -369,6 +387,10 @@ stop_mock "$SSH_PORT_A"
 
 start_mock_env "$SSH_PORT_A" "$ROOT" TORRUS_MOCK_POSIX_RENAME=1
 node "$RUST_DIR/scripts/edge-smoke.mjs" "http://127.0.0.1:$WEB_PORT" "$SSH_PORT_A" upload-posix
+stop_mock "$SSH_PORT_A"
+
+start_mock_env "$SSH_PORT_A" "$ROOT" TORRUS_MOCK_POSIX_RENAME=1 TORRUS_MOCK_FAIL_POSIX_RENAME=1
+node "$RUST_DIR/scripts/edge-smoke.mjs" "http://127.0.0.1:$WEB_PORT" "$SSH_PORT_A" upload-posix-fail
 stop_mock "$SSH_PORT_A"
 
 start_mock_env "$SSH_PORT_A" "$ROOT" TORRUS_MOCK_FAIL_STAGING_RENAME=1
@@ -409,6 +431,13 @@ CLONE_CAP_PORT=$((WEB_PORT + 64))
 start_alt_torrus "$CLONE_CAP_PORT" TORRUS_MAX_SSH_SESSIONS=1 TORRUS_MAX_SESSIONS_PER_SID=2
 start_mock "$SSH_PORT_A" "$ROOT"
 node "$RUST_DIR/scripts/edge-smoke.mjs" "http://127.0.0.1:$CLONE_CAP_PORT" "$SSH_PORT_A" limits-clone
+stop_mock "$SSH_PORT_A"
+stop_pid "$ALT_PID"
+
+CLONE_PENDING_PORT=$((WEB_PORT + 85))
+start_alt_torrus "$CLONE_PENDING_PORT" TORRUS_MAX_SSH_SESSIONS=2 TORRUS_MAX_SESSIONS_PER_SID=10 TORRUS_CONNECT_TIMEOUT=5
+start_mock_env "$SSH_PORT_A" "$ROOT" TORRUS_MOCK_AUTH_DELAY_MS=2000
+node "$RUST_DIR/scripts/edge-smoke.mjs" "http://127.0.0.1:$CLONE_PENDING_PORT" "$SSH_PORT_A" clone-capacity
 stop_mock "$SSH_PORT_A"
 stop_pid "$ALT_PID"
 
@@ -496,6 +525,13 @@ node "$RUST_DIR/scripts/edge-smoke.mjs" "http://127.0.0.1:$ID_CERT_PORT" "$SSH_P
 stop_mock "$SSH_PORT_A"
 stop_pid "$ALT_PID"
 
+ID_CERT_OK_PORT=$((WEB_PORT + 86))
+start_alt_torrus "$ID_CERT_OK_PORT" TORRUS_SSH_AGENT=0 TORRUS_SSH_IDENTITY="$WORK/agent_cert_key"
+start_mock "$SSH_PORT_A" "$ROOT"
+node "$RUST_DIR/scripts/edge-smoke.mjs" "http://127.0.0.1:$ID_CERT_OK_PORT" "$SSH_PORT_A" id-cert-ok
+stop_mock "$SSH_PORT_A"
+stop_pid "$ALT_PID"
+
 node "$RUST_DIR/scripts/bad-agent.mjs" "$WORK/bad-agent.sock" >"$WORK/bad-agent.log" 2>&1 &
 BAD_AGENT_PID=$!
 for _ in $(seq 1 50); do
@@ -517,6 +553,72 @@ start_mock_env "$SSH_PORT_A" "$ROOT" TORRUS_MOCK_AUTH_ERROR=1
 node "$RUST_DIR/scripts/edge-smoke.mjs" "http://127.0.0.1:$AGENT_ERR_PORT" "$SSH_PORT_A" auth-error
 stop_mock "$SSH_PORT_A"
 stop_pid "$ALT_PID"
+echo "== auth transport errors =="
+AUTH_DROP_PORT=$((WEB_PORT + 77))
+PROXY_PORT=$((WEB_PORT + 78))
+start_mock_env "$SSH_PORT_A" "$ROOT" TORRUS_MOCK_AUTH_DELAY_MS=1000
+node "$RUST_DIR/scripts/drop-proxy.mjs" "$PROXY_PORT" "$SSH_PORT_A" 300 >"$WORK/drop-proxy.log" 2>&1 &
+PROXY_PID=$!
+for _ in $(seq 1 50); do
+  nc -z 127.0.0.1 "$PROXY_PORT" >/dev/null 2>&1 && break
+  sleep 0.1
+done
+start_alt_torrus "$AUTH_DROP_PORT" TORRUS_SSH_AGENT=0 TORRUS_SSH_IDENTITY=
+node "$RUST_DIR/scripts/edge-smoke.mjs" "http://127.0.0.1:$AUTH_DROP_PORT" "$PROXY_PORT" auth-error password
+stop_pid "$ALT_PID"
+stop_pid "$PROXY_PID"
+stop_mock "$SSH_PORT_A"
+
+IDENTITY_DROP_PORT=$((WEB_PORT + 79))
+PROXY_PORT=$((WEB_PORT + 80))
+start_mock_env "$SSH_PORT_A" "$ROOT" TORRUS_MOCK_AUTH_DELAY_MS=1000
+node "$RUST_DIR/scripts/drop-proxy.mjs" "$PROXY_PORT" "$SSH_PORT_A" 300 >"$WORK/drop-proxy.log" 2>&1 &
+PROXY_PID=$!
+for _ in $(seq 1 50); do
+  nc -z 127.0.0.1 "$PROXY_PORT" >/dev/null 2>&1 && break
+  sleep 0.1
+done
+start_alt_torrus "$IDENTITY_DROP_PORT" TORRUS_SSH_AGENT=0 TORRUS_SSH_IDENTITY="$WORK/id_ed25519"
+node "$RUST_DIR/scripts/edge-smoke.mjs" "http://127.0.0.1:$IDENTITY_DROP_PORT" "$PROXY_PORT" auth-error
+stop_pid "$ALT_PID"
+stop_pid "$PROXY_PID"
+stop_mock "$SSH_PORT_A"
+
+CERT_DROP_PORT=$((WEB_PORT + 81))
+PROXY_PORT=$((WEB_PORT + 82))
+start_mock_env "$SSH_PORT_A" "$ROOT" TORRUS_MOCK_AUTH_DELAY_MS=1000
+node "$RUST_DIR/scripts/drop-proxy.mjs" "$PROXY_PORT" "$SSH_PORT_A" 300 >"$WORK/drop-proxy.log" 2>&1 &
+PROXY_PID=$!
+for _ in $(seq 1 50); do
+  nc -z 127.0.0.1 "$PROXY_PORT" >/dev/null 2>&1 && break
+  sleep 0.1
+done
+start_alt_torrus "$CERT_DROP_PORT" TORRUS_SSH_AGENT=0 TORRUS_SSH_IDENTITY="$WORK/agent_cert_key"
+node "$RUST_DIR/scripts/edge-smoke.mjs" "http://127.0.0.1:$CERT_DROP_PORT" "$PROXY_PORT" auth-error
+stop_pid "$ALT_PID"
+stop_pid "$PROXY_PID"
+stop_mock "$SSH_PORT_A"
+
+AGENT_DROP_PORT=$((WEB_PORT + 83))
+PROXY_PORT=$((WEB_PORT + 84))
+eval "$(ssh-agent -a "$WORK/drop-agent.sock")" >/dev/null
+SSH_AUTH_SOCK="$WORK/drop-agent.sock" ssh-add "$WORK/id_ed25519" >/dev/null 2>&1
+start_mock_env "$SSH_PORT_A" "$ROOT" TORRUS_MOCK_AUTH_DELAY_MS=1000
+node "$RUST_DIR/scripts/drop-proxy.mjs" "$PROXY_PORT" "$SSH_PORT_A" 300 >"$WORK/drop-proxy.log" 2>&1 &
+PROXY_PID=$!
+for _ in $(seq 1 50); do
+  nc -z 127.0.0.1 "$PROXY_PORT" >/dev/null 2>&1 && break
+  sleep 0.1
+done
+SSH_AUTH_SOCK="$WORK/drop-agent.sock" \
+  start_alt_torrus "$AGENT_DROP_PORT" TORRUS_SSH_AGENT=1 TORRUS_SSH_IDENTITY=
+node "$RUST_DIR/scripts/edge-smoke.mjs" "http://127.0.0.1:$AGENT_DROP_PORT" "$PROXY_PORT" auth-error
+stop_pid "$ALT_PID"
+stop_pid "$PROXY_PID"
+stop_mock "$SSH_PORT_A"
+SSH_AUTH_SOCK="$WORK/drop-agent.sock" ssh-agent -k >/dev/null 2>&1 || true
+echo "auth transport errors ok"
+
 echo "ssh agent certificates ok"
 
 echo "== tls and browser startup =="
@@ -597,4 +699,8 @@ STATUS=$(curl -sS -o /dev/null -w '%{http_code}' -X POST \
   "http://127.0.0.1:$WEB_PORT/_upload/init?session_id=s&tab_id=t" \
   -H 'Content-Type: application/json' --data-binary @"$WORK/oversized.json")
 [[ "$STATUS" == "400" ]] || { echo "oversized upload body status $STATUS" >&2; exit 1; }
+start_mock "$SSH_PORT_A" "$ROOT"
+node "$RUST_DIR/scripts/leave-upload.mjs" "http://127.0.0.1:$WEB_PORT" "$SSH_PORT_A"
+stop_torrus
+stop_mock "$SSH_PORT_A"
 echo "e2e ok"

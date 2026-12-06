@@ -215,6 +215,9 @@ const main = async () => {
   const nonEmptyDelete = waitFor('sftp:delete:result', p => p.tab_id === tab_id)
   socket.emit('sftp:delete', { session_id, tab_id, paths: [dir + '/sub'] })
   assert((await nonEmptyDelete).ok === false, 'non-empty delete should fail')
+  const emptyDirDelete = waitFor('sftp:delete:result', p => p.tab_id === tab_id)
+  socket.emit('sftp:delete', { session_id, tab_id, paths: [dir + '/empty'] })
+  assert((await emptyDirDelete).ok === true, 'empty directory delete should succeed')
   const tooManyMkdirs = waitFor('sftp:mkdirs:result', p => p.tab_id === tab_id)
   socket.emit('sftp:mkdirs', {
     session_id,
