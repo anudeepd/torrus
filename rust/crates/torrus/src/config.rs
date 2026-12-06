@@ -49,6 +49,7 @@ pub struct Config {
     pub keepalive_interval: Duration,
     pub cleanup_interval: Duration,
     pub connect_timeout: Duration,
+    pub probe_timeout: Duration,
 
     pub input_queue_bytes: usize,
     pub input_chunk_bytes: usize,
@@ -59,6 +60,7 @@ pub struct Config {
     pub upload_chunk_bytes: u64,
     pub upload_concurrency: usize,
     pub upload_session_ttl: Duration,
+    pub upload_sweep_interval: Duration,
     pub upload_max_sessions: usize,
 
     pub socket_max_payload: u64,
@@ -94,6 +96,7 @@ impl Default for Config {
             keepalive_interval: Duration::from_secs(30),
             cleanup_interval: Duration::from_secs(300),
             connect_timeout: Duration::from_secs(20),
+            probe_timeout: Duration::from_secs(5),
             input_queue_bytes: 1024 * 1024,
             input_chunk_bytes: 32 * 1024,
             sftp_inline_max: 5 * 1024 * 1024,
@@ -102,6 +105,7 @@ impl Default for Config {
             upload_chunk_bytes: 32 * 1024 * 1024,
             upload_concurrency: 4,
             upload_session_ttl: Duration::from_secs(3600),
+            upload_sweep_interval: Duration::from_secs(300),
             upload_max_sessions: 512,
             socket_max_payload: 10 * 1024 * 1024,
             dev_mode: false,
@@ -131,15 +135,15 @@ impl Config {
         cfg.strict_host_keys = std::env::var("TORRUS_SSH_HOST_KEY_POLICY")
             .map(|v| v.trim().eq_ignore_ascii_case("strict"))
             .unwrap_or(false);
-        if let Some(path) = std::env::var_os("TORRUS_SSH_KNOWN_HOSTS") {
-            cfg.known_hosts = PathBuf::from(path);
-        }
-        if let Some(path) = std::env::var_os("TORRUS_SESSIONS_FILE") {
-            cfg.sessions_file = PathBuf::from(path);
-        }
-        if let Some(path) = std::env::var_os("TORRUS_SSH_CONFIG") {
-            cfg.ssh_config = PathBuf::from(path);
-        }
+        cfg.known_hosts = std::env::var_os("TORRUS_SSH_KNOWN_HOSTS")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| cfg.known_hosts.clone());
+        cfg.sessions_file = std::env::var_os("TORRUS_SESSIONS_FILE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| cfg.sessions_file.clone());
+        cfg.ssh_config = std::env::var_os("TORRUS_SSH_CONFIG")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| cfg.ssh_config.clone());
         if std::env::var("TORRUS_TMUX")
             .map(|v| v.trim().eq_ignore_ascii_case("off"))
             .unwrap_or(false)
@@ -164,16 +168,22 @@ impl Config {
         cfg.max_sftp_batch_paths =
             env_usize("TORRUS_MAX_SFTP_BATCH_PATHS", cfg.max_sftp_batch_paths).max(1);
         cfg.idle_timeout =
-            Duration::from_secs(env_u64("TORRUS_IDLE_TIMEOUT", cfg.idle_timeout.as_secs()).max(60));
+            Duration::from_secs(env_u64("TORRUS_IDLE_TIMEOUT", cfg.idle_timeout.as_secs()).max(1));
         cfg.keepalive_interval = Duration::from_secs(
             env_u64(
                 "TORRUS_KEEPALIVE_INTERVAL",
                 cfg.keepalive_interval.as_secs(),
             )
-            .max(5),
+            .max(1),
+        );
+        cfg.cleanup_interval = Duration::from_secs(
+            env_u64("TORRUS_CLEANUP_INTERVAL", cfg.cleanup_interval.as_secs()).max(1),
         );
         cfg.connect_timeout = Duration::from_secs(
             env_u64("TORRUS_CONNECT_TIMEOUT", cfg.connect_timeout.as_secs()).max(1),
+        );
+        cfg.probe_timeout = Duration::from_secs(
+            env_u64("TORRUS_PROBE_TIMEOUT", cfg.probe_timeout.as_secs()).max(1),
         );
         cfg.input_queue_bytes =
             env_usize("TORRUS_INPUT_QUEUE_BYTES", cfg.input_queue_bytes).max(32 * 1024);
@@ -193,7 +203,14 @@ impl Config {
                 "TORRUS_UPLOAD_SESSION_TTL",
                 cfg.upload_session_ttl.as_secs(),
             )
-            .max(60),
+            .max(1),
+        );
+        cfg.upload_sweep_interval = Duration::from_secs(
+            env_u64(
+                "TORRUS_UPLOAD_SWEEP_INTERVAL",
+                cfg.upload_sweep_interval.as_secs(),
+            )
+            .max(1),
         );
         cfg.upload_max_sessions =
             env_usize("TORRUS_UPLOAD_MAX_SESSIONS", cfg.upload_max_sessions).max(1);
@@ -209,24 +226,12 @@ impl Config {
         tls_cert: Option<PathBuf>,
         log_file: Option<PathBuf>,
     ) {
-        if let Some(host) = host {
-            self.bind_host = host;
-        }
-        if let Some(port) = port {
-            self.bind_port = port;
-        }
-        if no_browser {
-            self.open_browser = false;
-        }
-        if tls_key.is_some() {
-            self.tls_key = tls_key;
-        }
-        if tls_cert.is_some() {
-            self.tls_cert = tls_cert;
-        }
-        if log_file.is_some() {
-            self.log_file = log_file;
-        }
+        self.bind_host = host.unwrap_or(self.bind_host);
+        self.bind_port = port.unwrap_or(self.bind_port);
+        self.open_browser = self.open_browser && !no_browser;
+        self.tls_key = tls_key.or_else(|| self.tls_key.take());
+        self.tls_cert = tls_cert.or_else(|| self.tls_cert.take());
+        self.log_file = log_file.or_else(|| self.log_file.take());
     }
 
     pub fn origin(&self) -> String {

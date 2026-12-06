@@ -25,11 +25,11 @@ const waitFor = (event, predicate = () => true, timeout = 15000) =>
     socket.on(event, handler)
   })
 
-const connect = async (tab = source_tab_id) => {
+const connect = async (tab = source_tab_id, sid = session_id) => {
   const connected = waitFor('ssh:connected', p => p.tab_id === tab)
   const error = waitFor('ssh:error', p => p.tab_id === tab)
   socket.emit('ssh:connect', {
-    session_id,
+    session_id: sid,
     tab_id: tab,
     host: '127.0.0.1',
     port,
@@ -83,6 +83,16 @@ const main = async () => {
     })
     const open = await opened
     if (open.ok !== false) throw new Error(`expected open failure, got ${JSON.stringify(open)}`)
+    if (mode === 'open') {
+      const secondOpen = waitFor('sftp:open:result', p => p.tab_id === 'fault-tab-2')
+      socket.emit('sftp:open', {
+        session_id,
+        tab_id: 'fault-tab-2',
+        source_tab_id,
+        path: '.',
+      })
+      if ((await secondOpen).ok !== false) throw new Error('root open should fail')
+    }
     disconnect()
     console.log(`fault ${mode} ok`)
   } else if (mode === 'sftp-open' || mode === 'sftp-stat') {
@@ -114,15 +124,15 @@ const main = async () => {
     disconnect()
     console.log(`fault ${mode} ok`)
   } else if (mode === 'limits') {
-    const first = await connect('fault-one')
+    const first = await connect('fault-one', 'fault-limits-a')
     if (!first.ok) throw new Error(`first connect failed: ${JSON.stringify(first)}`)
-    const second = await connect('fault-two')
+    const second = await connect('fault-two', 'fault-limits-b')
     if (second.ok || !['capacity_reached', 'session_limit'].includes(second.payload.code)) {
       throw new Error(`expected capacity/session limit, got ${JSON.stringify(second)}`)
     }
     const cloneError = waitFor('ssh:error', p => p.tab_id === 'fault-clone')
     socket.emit('ssh:clone', {
-      session_id,
+      session_id: 'fault-limits-a',
       source_tab_id: 'fault-one',
       new_tab_id: 'fault-clone',
     })
@@ -212,6 +222,11 @@ const main = async () => {
       const value = await result
       if (value.ok === true) throw new Error(`${event} should fail`)
     }
+
+    console.log('fault io: empty dir delete')
+    const emptyDelete = waitFor('sftp:delete:result', p => p.tab_id === tab_id)
+    socket.emit('sftp:delete', { session_id, tab_id, paths: ['/empty'] })
+    if ((await emptyDelete).ok === true) throw new Error('empty dir delete should fail')
 
     console.log('fault io: accounts')
     const accounts = waitFor('sftp:accounts:result', p => p.tab_id === tab_id)

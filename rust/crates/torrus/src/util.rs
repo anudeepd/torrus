@@ -296,7 +296,9 @@ mod tests {
         assert_eq!(normpath(""), ".");
         assert_eq!(normpath("/"), "/");
         assert_eq!(normpath(".."), "..");
+        assert_eq!(normpath("/.."), "/");
         assert_eq!(normpath("../a"), "../a");
+        assert_eq!(normpath("../../a"), "../../a");
         assert_eq!(basename("/"), "/");
         assert_eq!(dirname("/"), ".");
         assert_eq!(dirname("/a"), "/");

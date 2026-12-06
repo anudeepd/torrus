@@ -355,9 +355,6 @@ impl UploadStore {
                     );
                 }
             };
-            if chunk.is_empty() {
-                continue;
-            }
             if written + chunk.len() as u64 > remaining {
                 return error(
                     StatusCode::PAYLOAD_TOO_LARGE,
@@ -373,10 +370,12 @@ impl UploadStore {
                     "Upload session is closing.",
                 );
             };
-            if let Err(err) = file.seek(std::io::SeekFrom::Start(offset + written)).await {
+            // Seeking to an absolute position is local and cannot fail.
+            let _ = file.seek(std::io::SeekFrom::Start(offset + written)).await;
+            if let Err(err) = file.write_all(&chunk).await {
                 return sftp_error(SftpError::failed(format!("Upload write failed: {err}")));
             }
-            if let Err(err) = file.write_all(&chunk).await {
+            if let Err(err) = file.flush().await {
                 return sftp_error(SftpError::failed(format!("Upload write failed: {err}")));
             }
             written += chunk.len() as u64;
@@ -544,7 +543,7 @@ impl UploadStore {
     }
 
     pub async fn maintenance(self: Arc<Self>, mut shutdown: tokio::sync::watch::Receiver<bool>) {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
+        let mut interval = tokio::time::interval(self.config.upload_sweep_interval);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
