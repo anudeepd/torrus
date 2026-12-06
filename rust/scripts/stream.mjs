@@ -26,7 +26,6 @@ await new Promise((resolve, reject) => {
   socket.once('connect_error', reject)
 })
 socket.emit('session:register', { session_id, tab_id })
-const started = performance.now()
 socket.emit('ssh:connect', {
   session_id,
   tab_id,
@@ -40,10 +39,12 @@ socket.emit('ssh:connect', {
 await waitFor('ssh:connected', p => p.tab_id === tab_id)
 
 let received = 0
+let started = 0
 await new Promise((resolve, reject) => {
   const timer = setTimeout(() => reject(new Error(`timeout after ${received} bytes`)), 120000)
   socket.on('ssh:output', payload => {
     if (payload.tab_id !== tab_id) return
+    if (started === 0) started = performance.now()
     const data = Buffer.isBuffer(payload.data) ? payload.data : Buffer.from(payload.data)
     received += data.length
     if (received >= size + 64) {

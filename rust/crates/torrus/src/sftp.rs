@@ -28,6 +28,15 @@ use crate::session::{ClientHandler, Session};
 use crate::util::{basename, dedupe_arcname, dirname, join, resolve_remote_path};
 
 const STAGING_MARKER: &str = ".upload-part-";
+
+fn client_config() -> russh_sftp::client::Config {
+    russh_sftp::client::Config {
+        max_concurrent_reads: 32,
+        max_concurrent_writes: 32,
+        max_write_packet_len: 65535,
+        ..Default::default()
+    }
+}
 const ACCOUNT_CACHE: Duration = Duration::from_secs(60);
 const MAX_ACCOUNT_FILE: u64 = 1024 * 1024;
 
@@ -217,7 +226,7 @@ impl SftpManager {
             .request_subsystem(true, "sftp")
             .await
             .map_err(|err| map_sftp_error(err, ""))?;
-        let client = SftpSession::new(channel.into_stream())
+        let client = SftpSession::new_with_config(channel.into_stream(), client_config())
             .await
             .map_err(|err| SftpError::failed(err.to_string()))?;
         Ok(Arc::new(client))
@@ -694,7 +703,7 @@ impl SftpManager {
             .await
             .map_err(|err| map_sftp_error(err, ""))?;
         let client = Arc::new(
-            SftpSession::new(channel.into_stream())
+            SftpSession::new_with_config(channel.into_stream(), client_config())
                 .await
                 .map_err(|err| SftpError::failed(err.to_string()))?,
         );

@@ -51,7 +51,7 @@ off Paramiko's thread pool and the per-chunk `bytearray` copy.
 |---|---|
 | Replay ring | 10 KiB (`TORRUS_REPLAY_BYTES`) |
 | Input queue | 1 MiB (`TORRUS_INPUT_QUEUE_BYTES`), 32 KiB chunks |
-| SSH channel message buffer | 128 messages × up to 32 KiB, drained by the reader |
+| SSH channel message buffer | 128 messages × up to 64 KiB, drained by the reader |
 | Socket.IO outbound buffer | 128 packets; a slow client is disconnected and resumes from its offset |
 | SFTP tab | one subsystem channel, request multiplexing |
 | Upload session | one staging file handle, byte ranges, 32 MiB advertised window |
@@ -68,12 +68,12 @@ cargo bench -p torrus --bench buffers
 
 | Operation | Result |
 |---|---:|
-| `OutputRing::append` (16-byte chunk, 10 KiB ring) | 45.3 ns/op |
-| `RangeTracker::add` (random 2 KiB windows) | 12.2 ns/op |
+| `OutputRing::append` (16-byte chunk, 10 KiB ring) | 28.1 ns/op |
+| `RangeTracker::add` (random 2 KiB windows) | 11.2 ns/op |
 
-The replay append cost is dominated by the bounded trim check, not copying:
-the chunk is retained as a `Bytes` reference and only sliced when it falls out
-of the 10 KiB window.
+The replay append cost is a retained-byte counter and a bounded trim check,
+not copying: the chunk is kept as a `Bytes` reference and only sliced when it
+falls out of the 10 KiB window.
 
 ## Why the shape is different
 
@@ -107,8 +107,8 @@ server.
 | Metric | Torrus | Ghostty 1.4.0 | Rex 1.0.1 |
 |---|---:|---:|---:|
 | Idle RSS | **4.9 MiB** (server) | 120.7 MiB (app; +9.8 MiB login child) | 45.1 MiB (server, no sessions) |
-| Peak RSS while streaming 256 MiB | **11.3 MiB** | 172.9 MiB | 116.4 MiB |
-| 256 MiB output ingestion | **327–343 MiB/s** | 211–215 MiB/s (includes render) | 353–371 MiB/s (no GUI client) |
+| Peak RSS while streaming 256 MiB | **10.2 MiB** | 172.9 MiB | 116.4 MiB |
+| 256 MiB output ingestion | **316–322 MiB/s** | 211–215 MiB/s (includes render) | 353–371 MiB/s (no GUI client) |
 | Startup to ready/command | **11 ms** (`/healthz`) | 228–237 ms warm; 554 ms cold | 57 ms (server listening) |
 | Install footprint | **11 MB binary** | 67 MB app (43 MB binary) | 114 MB app (35 MB binary) |
 

@@ -1057,7 +1057,7 @@ fn client_config() -> client::Config {
         keepalive_interval: None,
         nodelay: true,
         window_size: 16 * 1024 * 1024,
-        maximum_packet_size: 32 * 1024,
+        maximum_packet_size: 65535,
         channel_buffer_size: 128,
         ..Default::default()
     }
