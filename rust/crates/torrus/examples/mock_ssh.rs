@@ -22,6 +22,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 #[derive(Clone)]
 struct Server {
     root: Option<PathBuf>,
+    stream_file: Option<PathBuf>,
     channels: Arc<tokio::sync::Mutex<HashMap<ChannelId, Channel<Msg>>>>,
 }
 
@@ -33,6 +34,7 @@ impl russh::server::Server for Server {
             probes: std::collections::HashSet::new(),
             shells: std::collections::HashSet::new(),
             root: self.root.clone(),
+            stream_file: self.stream_file.clone(),
             channels: self.channels.clone(),
         }
     }
@@ -42,6 +44,7 @@ struct Conn {
     probes: std::collections::HashSet<ChannelId>,
     shells: std::collections::HashSet<ChannelId>,
     root: Option<PathBuf>,
+    stream_file: Option<PathBuf>,
     channels: Arc<tokio::sync::Mutex<HashMap<ChannelId, Channel<Msg>>>>,
 }
 
@@ -86,6 +89,29 @@ impl russh::server::Handler for Conn {
         self.shells.insert(channel);
         session.channel_success(channel)?;
         session.data(channel, b"mock-shell-ready\r\n".to_vec())?;
+        if let Some(path) = self.stream_file.clone() {
+            let Some(channel) = self.channels.lock().await.remove(&channel) else {
+                return Ok(());
+            };
+            tokio::spawn(async move {
+                let Ok(mut file) = tokio::fs::File::open(&path).await else {
+                    return;
+                };
+                let mut buf = vec![0u8; 64 * 1024];
+                loop {
+                    match tokio::io::AsyncReadExt::read(&mut file, &mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => {
+                            if channel.data_bytes(buf[..read].to_vec()).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+                let _ = channel.eof().await;
+                let _ = channel.close().await;
+            });
+        }
         Ok(())
     }
 
@@ -579,6 +605,7 @@ async fn main() -> anyhow::Result<()> {
         .and_then(|value| value.parse().ok())
         .unwrap_or(2222);
     let root = std::env::var_os("TORRUS_MOCK_ROOT").map(PathBuf::from);
+    let stream_file = std::env::var_os("TORRUS_MOCK_STREAM_FILE").map(PathBuf::from);
     let mut rng = {
         use rand010::SeedableRng as _;
         rand010::rngs::StdRng::try_from_rng(&mut rand010::rngs::SysRng)?
@@ -594,6 +621,7 @@ async fn main() -> anyhow::Result<()> {
     };
     let mut server = Server {
         root,
+        stream_file,
         channels: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
     };
     server

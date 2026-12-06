@@ -460,6 +460,7 @@ impl UploadStore {
             return sftp_error(err);
         }
         self.sessions.remove(&id);
+        let _ = session.client.close().await;
         let resolved = session.resolved.clone();
         let size = session.size;
         Json(json!({"path": resolved, "size": size})).into_response()
@@ -509,6 +510,7 @@ impl UploadStore {
             drop(file);
         }
         let _ = session.client.remove_file(&session.staging).await;
+        let _ = session.client.close().await;
     }
 
     pub async fn sweep(&self) -> usize {

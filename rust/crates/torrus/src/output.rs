@@ -13,6 +13,7 @@ use bytes::Bytes;
 pub struct OutputRing {
     chunks: VecDeque<Bytes>,
     len: u64,
+    retained: u64,
     capacity: usize,
 }
 
@@ -21,6 +22,7 @@ impl OutputRing {
         Self {
             chunks: VecDeque::new(),
             len: 0,
+            retained: 0,
             capacity: capacity.max(1),
         }
     }
@@ -44,6 +46,7 @@ impl OutputRing {
             return;
         }
         self.len += data.len() as u64;
+        self.retained += data.len() as u64;
         self.chunks.push_back(data);
         self.trim();
     }
@@ -91,7 +94,7 @@ impl OutputRing {
     }
 
     pub fn snapshot(&self) -> Bytes {
-        let mut out = Vec::with_capacity(self.chunks.iter().map(Bytes::len).sum());
+        let mut out = Vec::with_capacity(self.retained as usize);
         for chunk in &self.chunks {
             out.extend_from_slice(chunk);
         }
