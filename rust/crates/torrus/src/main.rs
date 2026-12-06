@@ -58,8 +58,8 @@ async fn main() -> anyhow::Result<()> {
         Command::Serve(args) => {
             if args.ldap_config.is_some() || std::env::var_os("TORRUS_LDAP_CONFIG").is_some() {
                 anyhow::bail!(
-                    "LDAP authentication is not supported by this Rust build yet. \
-                     Unset TORRUS_LDAP_CONFIG / --ldap-config or run the Python build."
+                    "LDAP authentication is not implemented in this build. \
+                     Unset TORRUS_LDAP_CONFIG / --ldap-config to continue."
                 );
             }
             let mut config = Config::from_env();

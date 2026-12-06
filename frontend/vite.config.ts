@@ -36,7 +36,7 @@ export default defineConfig({
     },
   },
   build: {
-    outDir: '../src/torrus/static',
+    outDir: '../rust/static',
     emptyOutDir: true,
     // Keep small assets inline, but never the woff2 faces: inlined they made the
     // render-blocking stylesheet 415 KB (90% base64) and uncacheable per face.

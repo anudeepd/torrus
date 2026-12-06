@@ -8,9 +8,8 @@
 //! * the currently attached Socket.IO socket.
 //!
 //! Dropping the browser socket does not drop the SSH session: a reconnecting
-//! tab re-registers and receives exactly the bytes it missed. That is the same
-//! reliability property the Python server implemented with a thread pool, but
-//! here an idle session costs a parked async task instead of a worker thread.
+//! tab re-registers and receives exactly the bytes it missed. An idle session
+//! costs a parked async task instead of a worker thread.
 
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU16;

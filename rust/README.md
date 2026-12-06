@@ -1,12 +1,9 @@
 # Torrus — Rust backend
 
-This is the Rust rewrite of the Torrus backend. The React/xterm.js frontend is
-unchanged: the server speaks the same Socket.IO events and HTTP endpoints, so
-the existing static shell, saved servers, split panes, SFTP browser and chunked
-upload client keep working without a rebuild.
-
-The rewrite is on branch `rust-rewrite`. The Python implementation remains in
-`src/torrus/` for comparison and for LDAP deployments until the LDAP plan lands.
+Torrus is a web-based SSH terminal. The backend is written in Rust and serves
+the React/xterm.js frontend: the server speaks the same Socket.IO events and
+HTTP endpoints, so saved servers, split panes, the SFTP browser and the chunked
+upload client keep working.
 
 ## Quick start
 
@@ -16,15 +13,15 @@ cargo build --release -p torrus
 ./target/release/torrus serve
 ```
 
-The binary embeds the built frontend from `../src/torrus/static`, so it is a
-single deployable file. Build the frontend first if you change it:
+The binary embeds the built frontend from `static/`, so it is a single
+deployable file. Build the frontend first if you change it:
 
 ```bash
 cd frontend && npm ci && npm run build
 cd ../rust && cargo build --release -p torrus
 ```
 
-Useful flags mirror the Python CLI:
+Useful flags:
 
 ```bash
 torrus serve --host 0.0.0.0 --port 8080 --no-browser
@@ -66,10 +63,10 @@ torrus serve --log-file /var/log/torrus.log
 
 ## Not in this backend
 
-LDAP/ldapgate, the admin console, and the command/SFTP audit store are not part
+LDAP, the admin console, and the command/SFTP audit store are not part
 of this build. `--ldap-config` and `TORRUS_LDAP_CONFIG` fail closed with a clear
-message rather than silently serving unauthenticated terminals. Those features
-are intentionally left for the separate LDAP plan.
+message rather than silently serving unauthenticated terminals. They remain
+future work.
 
 Also still ahead: per-web-user SSH keys/quotas (needs the account model),
 ProxyJump/ProxyCommand (explicitly refused for now), port forwarding,
@@ -93,9 +90,8 @@ OutputRing                   zero-copy Bytes replay window (64 KiB/session)
 ```
 
 There is no thread per session. An idle terminal is a parked read future and a
-small replay ring. The Python server needed a worker thread for each blocking
-channel read; that is what capped it at 128 sessions by default. The Rust
-default is 1024 per process, and the ceiling is a deployment choice.
+small replay ring. The default is 1024 sessions per process, and the ceiling is
+a deployment choice.
 
 SFTP writes are multiplexed by `russh-sftp`; listing/mutation calls for one tab
 are serialized so the tab's current directory stays coherent. Upload windows are
@@ -106,11 +102,11 @@ serialized on one staging file handle, which makes out-of-order retries safe.
 Measured on macOS arm64, loopback, release build, with the included mock SSH
 server:
 
-| Metric | Rust | Python 0.2.66 |
-|---|---:|---:|
-| Idle RSS, no sessions | **4.9 MB** | 72.6 MB |
-| 1 MiB terminal echo | **71.4 MiB/s** | 4.9 MiB/s |
-| Release binary | **11 MB** (frontend embedded) | n/a |
+| Metric | Rust |
+|---|---:|
+| Idle RSS, no sessions | **4.9 MB** |
+| 1 MiB terminal echo | **71.4 MiB/s** |
+| Release binary | **11 MB** (frontend embedded) |
 
 Against local terminals (different layer — see the caveat below):
 
@@ -204,7 +200,7 @@ for API sessions. Browser sessions capture when `TORRUS_CAPTURE=true`.
 
 ## Configuration
 
-All Python environment variables that affect the backend are honoured, plus:
+Environment variables:
 
 | Variable | Default | Purpose |
 |---|---|---|

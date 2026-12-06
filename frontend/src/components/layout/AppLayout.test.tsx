@@ -228,7 +228,7 @@ describe('AppLayout LDAP auth handling', () => {
     })
   })
 
-  it('redirects to LDAPGate when a socket event reports expired auth', async () => {
+  it('redirects to the LDAP login page when a socket event reports expired auth', async () => {
     const { socket, redirectToLdapLogin } = await renderAppLayout()
 
     socket._trigger('ssh:error', {
@@ -252,7 +252,7 @@ describe('AppLayout LDAP auth handling', () => {
     expect(redirectToLdapLogin).not.toHaveBeenCalled()
   })
 
-  it('redirects to LDAPGate when an SFTP event reports expired auth', async () => {
+  it('redirects to the LDAP login page when an SFTP event reports expired auth', async () => {
     const { socket, redirectToLdapLogin } = await renderAppLayout()
 
     socket._trigger('sftp:list:result', {

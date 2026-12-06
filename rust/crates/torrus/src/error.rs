@@ -61,8 +61,8 @@ impl SshFailure {
     }
 }
 
-/// SFTP failures use the same codes as the Python server so the existing
-/// browser error copy keeps working.
+/// SFTP failures use stable codes so the existing browser error copy keeps
+/// working.
 #[derive(Debug, Clone, Serialize)]
 pub struct SftpError {
     pub code: &'static str,

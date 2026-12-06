@@ -33,7 +33,7 @@ use crate::sftp::{SftpManager, SftpTab, attachment_disposition};
 use crate::upload::UploadStore;
 use crate::util::{as_str, as_u64, random_token, valid_id};
 
-static ASSETS: Dir<'static> = include_dir!("$CARGO_MANIFEST_DIR/../../../src/torrus/static");
+static ASSETS: Dir<'static> = include_dir!("$CARGO_MANIFEST_DIR/../../static");
 
 const APP_SHELL_CACHE_CONTROL: &str = "no-cache, must-revalidate";
 const HASHED_ASSET_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
@@ -64,10 +64,10 @@ impl AppState {
     }
 }
 
-/// Per-socket connection attempts. The Python server also had a per-address
-/// bucket; behind a reverse proxy every browser shares that address, and the
-/// global session cap plus the per-socket bucket already bound the damage a
-/// single client can do. Add per-address limits at the trusted proxy edge.
+/// Per-socket connection attempts. Behind a reverse proxy every browser shares
+/// one address, so the global session cap and this per-socket bucket bound the
+/// damage a single client can do. Add per-address limits at the trusted proxy
+/// edge instead.
 pub struct RateLimiter {
     hits: parking_lot::Mutex<HashMap<String, Vec<Instant>>>,
 }
