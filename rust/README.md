@@ -47,7 +47,11 @@ torrus serve --log-file /var/log/torrus.log
 - Resumable chunked uploads with byte-range accounting, duplicate-window
   tolerance, hidden staging files and atomic publish.
 - Outbound SSH auth with password, SSH agent, private key files and OpenSSH
-  certificates (`TORRUS_SSH_IDENTITY`, `TORRUS_SSH_AGENT`).
+  certificates (`TORRUS_SSH_IDENTITY`, `TORRUS_SSH_AGENT`), plus
+  `~/.ssh/config` host aliases/ports/identity files (`TORRUS_SSH_CONFIG`).
+- Restart-survivable sessions for key/agent auth: host/user/port/size are
+  persisted (no passwords) and reconnected on startup, so tmux-backed shells
+  can be reattached after a Torrus restart.
 - Server-side terminal capture (vt100 state) and a bearer-token agent API for
   create, input, output, resize, interrupt, capture, wait and delete, plus a
   lifecycle SSE stream (`/api/v1/events`).
@@ -67,11 +71,12 @@ of this build. `--ldap-config` and `TORRUS_LDAP_CONFIG` fail closed with a clear
 message rather than silently serving unauthenticated terminals. Those features
 are intentionally left for the separate LDAP plan.
 
-Also still ahead: session survival across a Torrus process restart (tmux keeps
-the remote shell, but the registry does not survive), `~/.ssh/config` parsing,
-ProxyJump/ProxyCommand, port forwarding, application-level per-IP throttling
-(handle it at the edge when Torrus is behind a NAT/proxy), per-user quotas, and
-HA session migration.
+Also still ahead: per-web-user SSH keys/quotas (needs the account model),
+ProxyJump/ProxyCommand (explicitly refused for now), port forwarding,
+application-level per-IP throttling (handle it at the edge when Torrus is behind
+a NAT/proxy), server-side layout sync, shell integration/notifications, and
+HA/session migration. Password sessions are intentionally not restored: there is
+no safe place to persist a user's password.
 
 ## Architecture
 
@@ -211,6 +216,8 @@ All Python environment variables that affect the backend are honoured, plus:
 | `TORRUS_TMUX` | `auto` | `off` disables remote tmux persistence. |
 | `TORRUS_SSH_AGENT` | `true` | Try the local SSH agent for outbound auth. |
 | `TORRUS_SSH_IDENTITY` | `~/.ssh/id_ed25519,id_ecdsa,id_rsa` | Key files tried after password/agent. |
+| `TORRUS_SSH_CONFIG` | `~/.ssh/config` | Host aliases, ports and IdentityFile. |
+| `TORRUS_SESSIONS_FILE` | XDG state | Restart-survivable key/agent session descriptors. |
 | `TORRUS_API_TOKEN` | *(empty)* | Enable the bearer-token agent API. |
 | `TORRUS_CAPTURE` | `false` | Maintain vt100 state for browser sessions. |
 | `TORRUS_SSH_HOST_KEY_POLICY` | `accept-new` | `strict` also refuses unknown hosts. |

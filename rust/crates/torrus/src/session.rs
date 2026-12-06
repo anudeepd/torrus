@@ -29,7 +29,7 @@ use russh::keys::{
     Algorithm, PrivateKeyWithHashAlg, PublicKey, load_openssh_certificate, load_secret_key,
 };
 use russh::{ChannelMsg, ChannelReadHalf, ChannelWriteHalf};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use socketioxide::extract::SocketRef;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot};
 use tokio::task::AbortHandle;
@@ -40,6 +40,7 @@ use crate::hostkeys::{HostKeyStore, VerifyOutcome};
 use crate::netcheck::resolve_target;
 use crate::output::{OutputRing, sanitize_replay};
 use crate::sftp::SftpManager;
+use crate::ssh_config;
 use crate::util::{random_token, valid_id};
 use zeroize::Zeroizing;
 
@@ -132,6 +133,18 @@ pub struct SessionEvent {
     pub tab_id: String,
     pub stream_id: String,
     pub at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedSession {
+    session_id: String,
+    tab_id: String,
+    host: String,
+    port: u16,
+    username: String,
+    cols: u32,
+    rows: u32,
+    capture: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -571,12 +584,16 @@ pub struct SessionManager {
     sftp: std::sync::OnceLock<std::sync::Weak<SftpManager>>,
     permits: Arc<Semaphore>,
     events: broadcast::Sender<SessionEvent>,
+    sessions_file: std::path::PathBuf,
+    persisted: SyncMutex<HashMap<SessionKey, PersistedSession>>,
+    persist_lock: tokio::sync::Mutex<()>,
     shutting_down: AtomicBool,
 }
 
 impl SessionManager {
     pub fn new(config: Arc<Config>, store: Arc<HostKeyStore>) -> Arc<Self> {
         let permits = Arc::new(Semaphore::new(config.max_sessions));
+        let sessions_file = config.sessions_file.clone();
         let (events, _) = broadcast::channel(1024);
         Arc::new(Self {
             config,
@@ -588,6 +605,9 @@ impl SessionManager {
             sftp: std::sync::OnceLock::new(),
             permits,
             events,
+            sessions_file,
+            persisted: SyncMutex::new(HashMap::new()),
+            persist_lock: tokio::sync::Mutex::new(()),
             shutting_down: AtomicBool::new(false),
         })
     }
@@ -598,6 +618,112 @@ impl SessionManager {
 
     pub fn active_count(&self) -> usize {
         self.sessions.len()
+    }
+
+    async fn persist_add(&self, descriptor: PersistedSession) {
+        let key = SessionKey::new(descriptor.session_id.clone(), descriptor.tab_id.clone());
+        let json = {
+            let mut map = self.persisted.lock();
+            map.insert(key, descriptor);
+            match serde_json::to_vec_pretty(&map.values().collect::<Vec<_>>()) {
+                Ok(json) => json,
+                Err(err) => {
+                    tracing::warn!(%err, "could not serialize persisted sessions");
+                    return;
+                }
+            }
+        };
+        self.write_persisted(&json).await;
+    }
+
+    async fn persist_remove(&self, key: &SessionKey) {
+        let json = {
+            let mut map = self.persisted.lock();
+            if map.remove(key).is_none() {
+                return;
+            }
+            match serde_json::to_vec_pretty(&map.values().collect::<Vec<_>>()) {
+                Ok(json) => json,
+                Err(err) => {
+                    tracing::warn!(%err, "could not serialize persisted sessions");
+                    return;
+                }
+            }
+        };
+        self.write_persisted(&json).await;
+    }
+
+    async fn write_persisted(&self, json: &[u8]) {
+        let _guard = self.persist_lock.lock().await;
+        let path = &self.sessions_file;
+        if let Some(parent) = path.parent() {
+            let _ = tokio::fs::create_dir_all(parent).await;
+        }
+        let tmp = path.with_extension("tmp");
+        if let Err(err) = tokio::fs::write(&tmp, json).await {
+            tracing::warn!(path = %path.display(), %err, "could not write persisted sessions");
+            return;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = tokio::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).await;
+        }
+        if let Err(err) = tokio::fs::rename(&tmp, path).await {
+            tracing::warn!(path = %path.display(), %err, "could not publish persisted sessions");
+        }
+    }
+
+    /// Reconnect key/agent sessions that were live before this process started.
+    /// Password sessions are deliberately not persisted: there is no safe place
+    /// to keep a user's password, and tmux only preserves the remote shell.
+    pub async fn restore_persisted(self: &Arc<Self>) {
+        let bytes = match tokio::fs::read(&self.sessions_file).await {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+            Err(err) => {
+                tracing::warn!(path = %self.sessions_file.display(), %err, "could not read persisted sessions");
+                return;
+            }
+        };
+        let sessions: Vec<PersistedSession> = match serde_json::from_slice(&bytes) {
+            Ok(sessions) => sessions,
+            Err(err) => {
+                tracing::warn!(path = %self.sessions_file.display(), %err, "ignoring malformed persisted sessions");
+                return;
+            }
+        };
+        {
+            let mut map = self.persisted.lock();
+            for session in &sessions {
+                map.insert(
+                    SessionKey::new(&session.session_id, &session.tab_id),
+                    session.clone(),
+                );
+            }
+        }
+        for session in sessions {
+            let key = SessionKey::new(session.session_id, session.tab_id);
+            if self.get(&key).is_some() {
+                continue;
+            }
+            let request = ConnectRequest {
+                key: key.clone(),
+                host: session.host,
+                port: session.port,
+                username: session.username,
+                password: Zeroizing::new(String::new()),
+                cols: session.cols,
+                rows: session.rows,
+                capture: session.capture,
+            };
+            match self.connect_api(request).await {
+                Ok(_) => tracing::info!(key = %key, "restored persisted session"),
+                Err(err) => {
+                    tracing::warn!(key = %key, code = err.code, "could not restore persisted session")
+                }
+            }
+        }
     }
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<SessionEvent> {
@@ -720,7 +846,7 @@ impl SessionManager {
     async fn connect_inner(
         self: &Arc<Self>,
         socket: Option<&SocketRef>,
-        req: ConnectRequest,
+        mut req: ConnectRequest,
         permit: OwnedSemaphorePermit,
     ) -> Result<Arc<Session>, SshFailure> {
         // A reconnect creates a fresh shell; close any previous channel for
@@ -730,8 +856,20 @@ impl SessionManager {
                 .await;
         }
 
-        let addrs = resolve_target(&req.host, req.port, self.config.allow_private_hosts).await?;
-        tracing::info!(key = %req.key, host = %req.host, port = req.port, "connecting");
+        let ssh = ssh_config::resolve(&self.config.ssh_config, &req.host);
+        if let Some(jump) = &ssh.proxy_jump {
+            return Err(SshFailure::new(
+                "proxy_jump_unsupported",
+                format!("ProxyJump is configured for this host ({jump}) but is not supported yet."),
+            ));
+        }
+        let connect_host = ssh.hostname.unwrap_or_else(|| req.host.clone());
+        let connect_port = ssh.port.unwrap_or(req.port);
+        let mut identity_files = self.config.ssh_identity_files.clone();
+        identity_files.extend(ssh.identity_files);
+        let addrs =
+            resolve_target(&connect_host, connect_port, self.config.allow_private_hosts).await?;
+        tracing::info!(key = %req.key, host = %connect_host, port = connect_port, "connecting");
         let outcome = Arc::new(SyncMutex::new(None));
         let mut last_error: Option<russh::Error> = None;
         let mut handle = None;
@@ -739,8 +877,8 @@ impl SessionManager {
             let config = client_config();
             let handler = ClientHandler {
                 store: self.store.clone(),
-                host: req.host.clone(),
-                port: req.port,
+                host: connect_host.clone(),
+                port: connect_port,
                 outcome: outcome.clone(),
             };
             match tokio::time::timeout(
@@ -787,6 +925,7 @@ impl SessionManager {
                 &req.username,
                 req.password.as_str(),
                 &self.config,
+                &identity_files,
             ),
         )
         .await;
@@ -813,6 +952,8 @@ impl SessionManager {
             open_shell_channel(&handle, req.cols, req.rows).await?
         };
 
+        req.host = connect_host;
+        req.port = connect_port;
         let session = self
             .register(
                 req,
@@ -897,6 +1038,17 @@ impl SessionManager {
         is_root: bool,
         permit: OwnedSemaphorePermit,
     ) -> Arc<Session> {
+        let persist = req.password.is_empty();
+        let descriptor = PersistedSession {
+            session_id: req.key.session_id.clone(),
+            tab_id: req.key.tab_id.clone(),
+            host: req.host.clone(),
+            port: req.port,
+            username: req.username.clone(),
+            cols: req.cols,
+            rows: req.rows,
+            capture: req.capture,
+        };
         let output = OutputRing::new(self.config.replay_bytes);
         let chunk_capacity = (self.config.input_queue_bytes / self.config.input_chunk_bytes).max(8);
         let (input_tx, input_rx) = mpsc::channel(chunk_capacity);
@@ -934,6 +1086,9 @@ impl SessionManager {
         });
         self.sessions.insert(req.key.clone(), session.clone());
         self.emit_event("opened", &session);
+        if persist {
+            self.persist_add(descriptor).await;
+        }
 
         let writer_session = session.clone();
         let writer_task = tokio::spawn(async move {
@@ -997,6 +1152,9 @@ impl SessionManager {
             .map(|(_, value)| value)
             .filter(|value| Arc::ptr_eq(value, session));
         if removed.is_some() || already_closed {
+            if !self.shutting_down.load(Ordering::Acquire) {
+                self.persist_remove(&session.key).await;
+            }
             self.cleanup_sftp_for_session(session).await;
         }
     }
@@ -1013,6 +1171,9 @@ impl SessionManager {
     async fn close_session_value(&self, session: Arc<Session>, reason: &str) {
         if session.begin_close(reason) {
             self.emit_event("closed", &session);
+            if !self.shutting_down.load(Ordering::Acquire) {
+                self.persist_remove(&session.key).await;
+            }
             let _ = session.writer.eof().await;
             let _ = session.writer.close().await;
         }
@@ -1250,6 +1411,7 @@ async fn authenticate_outbound(
     username: &str,
     password: &str,
     config: &Config,
+    identity_files: &[std::path::PathBuf],
 ) -> Result<bool, SshFailure> {
     if !password.is_empty() {
         match handle
@@ -1264,7 +1426,7 @@ async fn authenticate_outbound(
     if config.ssh_agent && try_agent(handle, username).await {
         return Ok(true);
     }
-    if try_identity_files(handle, username, &config.ssh_identity_files).await {
+    if try_identity_files(handle, username, identity_files).await {
         return Ok(true);
     }
     Ok(false)

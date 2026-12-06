@@ -31,6 +31,10 @@ pub struct Config {
     pub allow_private_hosts: bool,
     pub strict_host_keys: bool,
     pub known_hosts: PathBuf,
+    /// Where restart-survivable key/agent session descriptors are kept.
+    pub sessions_file: PathBuf,
+    /// OpenSSH client config used for host aliases and identity files.
+    pub ssh_config: PathBuf,
     pub tmux: TmuxMode,
     /// Try the local SSH agent for outbound authentication.
     pub ssh_agent: bool,
@@ -77,6 +81,8 @@ impl Default for Config {
             allow_private_hosts: false,
             strict_host_keys: false,
             known_hosts: default_known_hosts(),
+            sessions_file: default_sessions_file(),
+            ssh_config: home_dir().join(".ssh").join("config"),
             tmux: TmuxMode::Auto,
             ssh_agent: true,
             ssh_identity_files: default_identity_files(),
@@ -128,6 +134,12 @@ impl Config {
             .unwrap_or(false);
         if let Some(path) = std::env::var_os("TORRUS_SSH_KNOWN_HOSTS") {
             cfg.known_hosts = PathBuf::from(path);
+        }
+        if let Some(path) = std::env::var_os("TORRUS_SESSIONS_FILE") {
+            cfg.sessions_file = PathBuf::from(path);
+        }
+        if let Some(path) = std::env::var_os("TORRUS_SSH_CONFIG") {
+            cfg.ssh_config = PathBuf::from(path);
         }
         if std::env::var("TORRUS_TMUX")
             .map(|v| v.trim().eq_ignore_ascii_case("off"))
@@ -250,6 +262,13 @@ pub fn public_config() -> PublicConfig {
         is_admin: false,
         version: env!("CARGO_PKG_VERSION"),
     }
+}
+
+fn default_sessions_file() -> PathBuf {
+    let base = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home_dir().join(".local").join("state"));
+    base.join("torrus").join("sessions.json")
 }
 
 fn default_known_hosts() -> PathBuf {

@@ -10,6 +10,12 @@ SSH_PORT_A="${2:-12241}"
 SSH_PORT_B="${3:-12242}"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/torrus-e2e.XXXXXX")"
 ssh-keygen -q -t ed25519 -N "" -f "$WORK/id_ed25519" >/dev/null
+cat >"$WORK/ssh_config" <<EOF
+Host mockalias
+  HostName 127.0.0.1
+  Port $SSH_PORT_A
+  IdentityFile $WORK/id_ed25519
+EOF
 TORRUS_PID=""
 MOCK_PID=""
 
@@ -25,7 +31,9 @@ start_torrus() {
   TORRUS_SSH_KNOWN_HOSTS="$WORK/known_hosts" \
   TORRUS_ALLOW_PRIVATE_HOSTS=true \
   TORRUS_API_TOKEN=test-token \
+  TORRUS_SESSIONS_FILE="$WORK/sessions.json" \
   TORRUS_SSH_IDENTITY="$WORK/id_ed25519" \
+  TORRUS_SSH_CONFIG="$WORK/ssh_config" \
   TORRUS_SSH_AGENT=0 \
   TORRUS_LOG_FILE="$WORK/torrus.log" \
   "$RUST_DIR/target/debug/torrus" serve --no-browser --host 127.0.0.1 --port "$WEB_PORT" \
@@ -65,6 +73,14 @@ start_mock() {
   echo "mock ssh did not start on $port" >&2
   cat "$WORK/mock-$port.log" >&2 || true
   exit 1
+}
+
+stop_torrus() {
+  if [[ -n "$TORRUS_PID" ]]; then
+    kill "$TORRUS_PID" 2>/dev/null || true
+    wait "$TORRUS_PID" 2>/dev/null || true
+    TORRUS_PID=""
+  fi
 }
 
 stop_mock() {
@@ -123,6 +139,31 @@ stop_mock "$SSH_PORT_A"
 echo "== agent API =="
 start_mock "$SSH_PORT_A"
 TORRUS_API_TOKEN=test-token node "$RUST_DIR/scripts/api-smoke.mjs" "http://127.0.0.1:$WEB_PORT" "$SSH_PORT_A"
+stop_mock "$SSH_PORT_A"
+
+echo "== session restore after restart =="
+start_mock "$SSH_PORT_A"
+CREATE=$(curl -fsS "http://127.0.0.1:$WEB_PORT/api/v1/sessions" \
+  -H "Authorization: Bearer test-token" -H 'Content-Type: application/json' \
+  -d "{\"host\":\"127.0.0.1\",\"port\":$SSH_PORT_A,\"username\":\"tester\",\"cols\":80,\"rows\":24,\"capture\":false}")
+SID=$(printf '%s' "$CREATE" | python3 -c 'import json,sys; print(json.load(sys.stdin)["session_id"])')
+TAB=$(printf '%s' "$CREATE" | python3 -c 'import json,sys; print(json.load(sys.stdin)["tab_id"])')
+[[ -s "$WORK/sessions.json" ]] || { echo "sessions file not written" >&2; exit 1; }
+grep -q "$SID" "$WORK/sessions.json" || { echo "session descriptor missing" >&2; exit 1; }
+stop_torrus
+start_torrus
+for _ in $(seq 1 100); do
+  if curl -fsS "http://127.0.0.1:$WEB_PORT/api/v1/sessions" \
+    -H "Authorization: Bearer test-token" | grep -q "$SID"; then
+    break
+  fi
+  sleep 0.1
+done
+curl -fsS "http://127.0.0.1:$WEB_PORT/api/v1/sessions/$SID/$TAB" \
+  -H "Authorization: Bearer test-token" | grep -q "$SID"
+curl -fsS -X DELETE "http://127.0.0.1:$WEB_PORT/api/v1/sessions/$SID/$TAB" \
+  -H "Authorization: Bearer test-token" >/dev/null
+echo "session $SID restored after restart"
 stop_mock "$SSH_PORT_A"
 
 echo "== sftp and uploads =="
