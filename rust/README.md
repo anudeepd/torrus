@@ -56,8 +56,8 @@ torrus serve --log-file /var/log/torrus.log
   dialed by IP so DNS rebinding cannot bypass it.
 - Bounded sessions, input queues, output replays, upload sessions and socket
   buffers. Every limit has an environment override.
-- TLS, security headers, CSP nonce, immutable asset caching, health endpoint,
-  graceful shutdown, optional file logging.
+- TLS, security headers, CSP nonce, immutable asset caching, health and
+  Prometheus metrics endpoints, graceful shutdown, optional file logging.
 
 ## Not in this backend
 
@@ -68,8 +68,9 @@ are intentionally left for the separate LDAP plan.
 
 Also still ahead: session survival across a Torrus process restart (tmux keeps
 the remote shell, but the registry does not survive), `~/.ssh/config` parsing,
-ProxyJump/ProxyCommand, port forwarding, per-user quotas, and HA session
-migration.
+ProxyJump/ProxyCommand, port forwarding, application-level per-IP throttling
+(handle it at the edge when Torrus is behind a NAT/proxy), per-user quotas, and
+HA session migration.
 
 ## Architecture
 

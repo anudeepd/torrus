@@ -77,8 +77,11 @@ impl RateLimiter {
     }
 
     fn allow(&self, sid: &str) -> bool {
+        self.allow_key(format!("sid:{sid}"), 10)
+    }
+
+    fn allow_key(&self, key: String, max: usize) -> bool {
         const WINDOW: Duration = Duration::from_secs(60);
-        const MAX: usize = 10;
         let now = Instant::now();
         let mut hits = self.hits.lock();
         if hits.len() > 10_000 {
@@ -88,9 +91,9 @@ impl RateLimiter {
                     .is_some_and(|last| now.duration_since(*last) < WINDOW)
             });
         }
-        let values = hits.entry(sid.to_string()).or_default();
+        let values = hits.entry(key).or_default();
         values.retain(|value| now.duration_since(*value) < WINDOW);
-        if values.len() >= MAX {
+        if values.len() >= max {
             return false;
         }
         values.push(now);
@@ -137,6 +140,7 @@ pub fn router(state: AppState, io_layer: SocketIoLayer) -> Router {
             get(admin_unavailable).post(admin_unavailable),
         )
         .route("/healthz", get(healthz))
+        .route("/metrics", get(metrics))
         .route("/sftp/download", get(sftp_download))
         .route("/sftp/bulk-download", post(sftp_bulk_download))
         .nest("/_upload", uploads)
@@ -174,6 +178,28 @@ async fn healthz(State(state): State<AppState>) -> Response {
         "uploads": state.uploads.active_count(),
     }))
     .into_response()
+}
+
+async fn metrics(State(state): State<AppState>) -> Response {
+    let body = format!(
+        "# HELP torrus_sessions_active Live SSH sessions on this node.\n\
+         # TYPE torrus_sessions_active gauge\n\
+         torrus_sessions_active {}\n\
+         # HELP torrus_uploads_active Live resumable upload sessions.\n\
+         # TYPE torrus_uploads_active gauge\n\
+         torrus_uploads_active {}\n\
+         # HELP torrus_session_limit Configured session ceiling.\n\
+         # TYPE torrus_session_limit gauge\n\
+         torrus_session_limit {}\n\
+         # HELP torrus_build_info Build metadata.\n\
+         # TYPE torrus_build_info gauge\n\
+         torrus_build_info{{version=\"{}\"}} 1\n",
+        state.sessions.active_count(),
+        state.uploads.active_count(),
+        state.config.max_sessions,
+        env!("CARGO_PKG_VERSION"),
+    );
+    ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], body).into_response()
 }
 
 async fn upload_init(
