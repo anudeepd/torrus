@@ -2,7 +2,7 @@
 //!
 //! Every knob is an environment variable so the existing service units and
 //! container images keep working. CLI flags for the same values are applied on
-//! top by [`crate::cli`].
+//! top by the binary CLI layer.
 
 use std::net::IpAddr;
 use std::path::PathBuf;
