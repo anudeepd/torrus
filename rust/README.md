@@ -1,0 +1,161 @@
+# Torrus — Rust backend
+
+This is the Rust rewrite of the Torrus backend. The React/xterm.js frontend is
+unchanged: the server speaks the same Socket.IO events and HTTP endpoints, so
+the existing static shell, saved servers, split panes, SFTP browser and chunked
+upload client keep working without a rebuild.
+
+The rewrite is on branch `rust-rewrite`. The Python implementation remains in
+`src/torrus/` for comparison and for LDAP deployments until the LDAP plan lands.
+
+## Quick start
+
+```bash
+cd rust
+cargo build --release -p torrus
+./target/release/torrus serve
+```
+
+The binary embeds the built frontend from `../src/torrus/static`, so it is a
+single deployable file. Build the frontend first if you change it:
+
+```bash
+cd frontend && npm ci && npm run build
+cd ../rust && cargo build --release -p torrus
+```
+
+Useful flags mirror the Python CLI:
+
+```bash
+torrus serve --host 0.0.0.0 --port 8080 --no-browser
+torrus serve --ssl-keyfile key.pem --ssl-certfile cert.pem
+torrus serve --log-file /var/log/torrus.log
+```
+
+## What is implemented
+
+- Web terminal over Socket.IO with the existing xterm.js client.
+- Multiple tabs, clone, resize, interrupt (Ctrl+C priority over queued input).
+- Server-owned sessions: browser reload/reconnect replays only the bytes the
+  terminal has not drawn, using `(stream, offset)` resume tokens.
+- tmux persistence when the remote host has tmux (`TORRUS_TMUX=off` disables).
+- SFTP: browse, list, inline download, streaming download, bulk ZIP download,
+  upload, delete, rename, mkdir, mkdir -p, chmod, chown, account maps.
+- Resumable chunked uploads with byte-range accounting, duplicate-window
+  tolerance, hidden staging files and atomic publish.
+- Trust-on-first-use host keys, strict mode, hashed/wildcard `known_hosts`,
+  and host-key-change detection.
+- Private/loopback/link-local/CGNAT/metadata target blocking, resolved once and
+  dialed by IP so DNS rebinding cannot bypass it.
+- Bounded sessions, input queues, output replays, upload sessions and socket
+  buffers. Every limit has an environment override.
+- TLS, security headers, CSP nonce, immutable asset caching, health endpoint,
+  graceful shutdown, optional file logging.
+
+## Not in this backend
+
+LDAP/ldapgate, the admin console, and the command/SFTP audit store are not part
+of this build. `--ldap-config` and `TORRUS_LDAP_CONFIG` fail closed with a clear
+message rather than silently serving unauthenticated terminals. Those features
+are intentionally left for the separate LDAP plan.
+
+## Architecture
+
+```
+axum + socketioxide          HTTP, static shell, Socket.IO
+        │
+SessionManager               one async read task + one write task per tab
+        │                     bounded input channel, priority interrupt
+        └── russh             one SSH transport, N shell/SFTP channels
+SftpManager                  per-tab subsystem channel, multiplexed requests
+UploadStore                  byte-range accounting + HTTP streaming
+HostKeyStore                 TOFU + OpenSSH known_hosts compatibility
+OutputRing                   zero-copy Bytes replay window (10 KiB/session)
+```
+
+There is no thread per session. An idle terminal is a parked read future and a
+small replay ring. The Python server needed a worker thread for each blocking
+channel read; that is what capped it at 128 sessions by default. The Rust
+default is 1024 per process, and the ceiling is a deployment choice.
+
+SFTP writes are multiplexed by `russh-sftp`; listing/mutation calls for one tab
+are serialized so the tab's current directory stays coherent. Upload windows are
+serialized on one staging file handle, which makes out-of-order retries safe.
+
+## Performance
+
+Measured on macOS arm64, loopback, release build, with the included mock SSH
+server:
+
+| Metric | Rust | Python 0.2.66 |
+|---|---:|---:|
+| Idle RSS, no sessions | **4.9 MB** | 72.6 MB |
+| 1 MiB terminal echo | **71.4 MiB/s** | 4.9 MiB/s |
+| Release binary | **11 MB** (frontend embedded) | n/a |
+
+The echo test measures the full path: browser-style Socket.IO input → SSH →
+remote echo → Socket.IO binary output. It is a localhost sanity benchmark, not
+a WAN claim. See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for methodology and
+the per-session memory budget.
+
+## Testing
+
+```bash
+cd rust
+cargo test                 # unit + SFTP handshake
+cargo clippy --all-targets -- -D warnings
+cargo bench -p torrus      # replay ring and range tracker
+```
+
+The end-to-end suite starts the real binary and a disposable SSH server, then
+runs the same Socket.IO client the browser uses:
+
+```bash
+rust/scripts/e2e.sh
+```
+
+It covers the wire protocol, terminal echo/resize/interrupt/resume, host-key
+pinning and mismatch, SFTP listing/download/mutations, resumable uploads with a
+duplicate window, bulk ZIP, and security headers. It requires `node`, `curl`
+and `nc`. The frontend's `node_modules` must be installed (it reuses its
+`socket.io-client`).
+
+## Configuration
+
+All Python environment variables that affect the backend are honoured, plus:
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `TORRUS_MAX_SSH_SESSIONS` | `1024` | Live shells per process. |
+| `TORRUS_REPLAY_BYTES` | `10240` | Per-session replay window. |
+| `TORRUS_INPUT_QUEUE_BYTES` | `1048576` | Per-session input backpressure bound. |
+| `TORRUS_IDLE_TIMEOUT` | `14400` | Seconds before a detached, silent session is reaped. |
+| `TORRUS_KEEPALIVE_INTERVAL` | `30` | SSH keepalive seconds. |
+| `TORRUS_TMUX` | `auto` | `off` disables remote tmux persistence. |
+| `TORRUS_SSH_HOST_KEY_POLICY` | `accept-new` | `strict` also refuses unknown hosts. |
+| `TORRUS_SSH_KNOWN_HOSTS` | XDG state | TOFU store; system `known_hosts` is also read. |
+| `TORRUS_ALLOW_PRIVATE_HOSTS` | `false` | Allow LAN/loopback/CGNAT targets. |
+| `TORRUS_SFTP_INLINE_MAX_BYTES` | `5242880` | Inline download cap. |
+| `TORRUS_BULK_ZIP_MAX_BYTES` | `2147483648` | Bulk archive cap. |
+| `TORRUS_MAX_UPLOAD_BYTES` | `1099511627776` | Single upload cap. |
+| `TORRUS_UPLOAD_CHUNK_BYTES` | `33554432` | Window size advertised to the browser. |
+| `TORRUS_UPLOAD_CONCURRENCY` | `4` | Windows the browser may keep in flight. |
+| `TORRUS_UPLOAD_SESSION_TTL` | `3600` | Resume window for an interrupted upload. |
+| `TORRUS_UPLOAD_MAX_SESSIONS` | `512` | Concurrent upload sessions. |
+
+## Scaling
+
+SSH sessions are stateful and live on the node that terminated the TCP
+connection. Scale horizontally with:
+
+1. Many Torrus processes behind a load balancer.
+2. Sticky routing for `/socket.io` (Engine.IO polling and websocket upgrade need
+   the same node). Websocket-only deployments can use a consistent-hash rule.
+3. A shared or per-node known_hosts volume; it is only read/written during
+   connection setup.
+4. Per-node limits sized to RAM: the budget is roughly
+   `10 KiB replay + up to 1 MiB input + 128 SSH channel messages` per active
+   shell, plus one SFTP channel and one upload handle per active transfer.
+
+There is no global mutable session registry, so adding nodes is linear; nothing
+coordinates across them on the terminal data path.

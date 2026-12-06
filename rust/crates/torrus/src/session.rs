@@ -1,0 +1,1119 @@
+//! SSH session registry.
+//!
+//! One [`Session`] is one interactive shell channel. It owns:
+//!
+//! * a bounded replay buffer (last N bytes of output),
+//! * a bounded input channel (backpressure to the browser),
+//! * a priority control channel (Ctrl+C jumps ordinary input),
+//! * the currently attached Socket.IO socket.
+//!
+//! Dropping the browser socket does not drop the SSH session: a reconnecting
+//! tab re-registers and receives exactly the bytes it missed. That is the same
+//! reliability property the Python server implemented with a thread pool, but
+//! here an idle session costs a parked async task instead of a worker thread.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::Context as _;
+use bytes::Bytes;
+use dashmap::DashMap;
+use parking_lot::{Mutex as SyncMutex, RwLock};
+use russh::client::{self, Handle};
+use russh::{ChannelMsg, ChannelReadHalf, ChannelWriteHalf};
+use serde::Serialize;
+use socketioxide::extract::SocketRef;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::task::AbortHandle;
+
+use crate::config::{Config, TmuxMode};
+use crate::error::{SshFailure, map_ssh_error};
+use crate::hostkeys::{HostKeyStore, VerifyOutcome};
+use crate::netcheck::resolve_target;
+use crate::output::{OutputRing, sanitize_replay};
+use crate::sftp::SftpManager;
+use crate::util::{random_token, valid_id};
+use zeroize::Zeroizing;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SessionKey {
+    pub session_id: String,
+    pub tab_id: String,
+}
+
+impl SessionKey {
+    pub fn new(session_id: impl Into<String>, tab_id: impl Into<String>) -> Self {
+        Self {
+            session_id: session_id.into(),
+            tab_id: tab_id.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for SessionKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.session_id, self.tab_id)
+    }
+}
+
+#[derive(Clone)]
+pub struct ConnectRequest {
+    pub key: SessionKey,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub password: Zeroizing<String>,
+    pub cols: u32,
+    pub rows: u32,
+}
+
+impl std::fmt::Debug for ConnectRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectRequest")
+            .field("key", &self.key)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .field("cols", &self.cols)
+            .field("rows", &self.rows)
+            .finish()
+    }
+}
+
+struct Attachment {
+    sid: String,
+    socket: SocketRef,
+}
+
+pub struct Session {
+    pub key: SessionKey,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub stream_id: String,
+    pub generation: u64,
+    pub created_at: SystemTime,
+    pub is_root: bool,
+    pub cols: AtomicU32,
+    pub rows: AtomicU32,
+    last_activity: AtomicU64,
+    closed: AtomicBool,
+    handle: Arc<Handle<ClientHandler>>,
+    writer: ChannelWriteHalf<client::Msg>,
+    output: SyncMutex<OutputRing>,
+    input_tx: mpsc::Sender<Bytes>,
+    control_tx: mpsc::Sender<ControlRequest>,
+    attached: RwLock<Option<Attachment>>,
+    reader_abort: std::sync::OnceLock<AbortHandle>,
+    writer_abort: std::sync::OnceLock<AbortHandle>,
+    _permit: OwnedSemaphorePermit,
+}
+
+pub struct ControlRequest {
+    data: Bytes,
+    reply: oneshot::Sender<&'static str>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InterruptResult {
+    Sent,
+    Queued,
+    Unknown,
+}
+
+#[derive(Serialize)]
+struct OutputPayload<'a> {
+    tab_id: &'a str,
+    data: Bytes,
+    offset: u64,
+    stream: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reset: Option<bool>,
+}
+
+#[derive(Serialize)]
+struct ClosedPayload<'a> {
+    tab_id: &'a str,
+    reason: &'a str,
+}
+
+impl Session {
+    fn touch(&self) {
+        self.last_activity.store(now_unix(), Ordering::Relaxed);
+    }
+
+    pub fn idle_for(&self) -> Duration {
+        Duration::from_secs(now_unix().saturating_sub(self.last_activity.load(Ordering::Relaxed)))
+    }
+
+    pub fn is_alive(&self) -> bool {
+        !self.closed.load(Ordering::Acquire) && !self.handle.is_closed()
+    }
+
+    /// Open an additional channel on this session's SSH transport.
+    pub async fn open_channel(&self) -> Result<russh::Channel<client::Msg>, russh::Error> {
+        self.handle.channel_open_session().await
+    }
+
+    fn mark_closed(&self) -> bool {
+        !self.closed.swap(true, Ordering::AcqRel)
+    }
+
+    async fn publish(&self, data: Bytes) {
+        if data.is_empty() {
+            return;
+        }
+        self.touch();
+        let (offset, socket) = {
+            let mut output = self.output.lock();
+            output.append(data.clone());
+            (output.len(), self.snapshot_attachment())
+        };
+        if let Some((sid, socket)) = socket {
+            let payload = OutputPayload {
+                tab_id: &self.key.tab_id,
+                data,
+                offset,
+                stream: &self.stream_id,
+                reset: None,
+            };
+            if socket.emit("ssh:output", &payload).is_err() {
+                tracing::warn!(key = %self.key, sid, "socket output buffer full; forcing reconnect");
+                let _ = socket.disconnect();
+                self.detach(&sid);
+            }
+        }
+    }
+
+    fn snapshot_attachment(&self) -> Option<(String, SocketRef)> {
+        self.attached
+            .read()
+            .as_ref()
+            .map(|a| (a.sid.clone(), a.socket.clone()))
+    }
+
+    pub fn detach(&self, sid: &str) {
+        let mut attached = self.attached.write();
+        if attached.as_ref().is_some_and(|a| a.sid == sid) {
+            *attached = None;
+        }
+    }
+
+    /// Re-attach a browser socket and replay output.
+    ///
+    /// Returns `resumed` when everything the browser already drew is still in
+    /// the ring; otherwise the caller sends a reset snapshot.
+    pub fn restore(
+        &self,
+        sid: &str,
+        socket: &SocketRef,
+        resume: Option<(&str, u64)>,
+    ) -> (&'static str, bool) {
+        if !self.is_alive() {
+            return ("dead", false);
+        }
+        self.touch();
+        {
+            let mut attached = self.attached.write();
+            *attached = Some(Attachment {
+                sid: sid.to_string(),
+                socket: socket.clone(),
+            });
+        }
+
+        let (chunks, snapshot, total, reset) = {
+            let output = self.output.lock();
+            match resume {
+                Some((stream, offset)) if stream == self.stream_id => {
+                    match output.chunks_from(offset) {
+                        Some(chunks) => (chunks, None, output.len(), None),
+                        None => (
+                            Vec::new(),
+                            Some(sanitize_replay(&output.snapshot())),
+                            output.len(),
+                            Some(true),
+                        ),
+                    }
+                }
+                Some(_) => {
+                    // The stream id belongs to a previous shell; the terminal
+                    // must clear before the new session is painted.
+                    (
+                        Vec::new(),
+                        Some(sanitize_replay(&output.snapshot())),
+                        output.len(),
+                        Some(true),
+                    )
+                }
+                None => (
+                    Vec::new(),
+                    Some(sanitize_replay(&output.snapshot())),
+                    output.len(),
+                    None,
+                ),
+            }
+        };
+
+        if let Some(snapshot) = snapshot {
+            // An empty snapshot still matters when the stream changed: the
+            // browser needs the reset flag to clear its old terminal.
+            if !snapshot.is_empty() || reset == Some(true) {
+                let payload = OutputPayload {
+                    tab_id: &self.key.tab_id,
+                    data: snapshot,
+                    offset: total,
+                    stream: &self.stream_id,
+                    reset,
+                };
+                let _ = socket.emit("ssh:output", &payload);
+            }
+        } else {
+            for (offset, chunk) in chunks {
+                if chunk.is_empty() {
+                    continue;
+                }
+                let payload = OutputPayload {
+                    tab_id: &self.key.tab_id,
+                    data: chunk,
+                    offset,
+                    stream: &self.stream_id,
+                    reset: None,
+                };
+                let _ = socket.emit("ssh:output", &payload);
+            }
+        }
+        (
+            if reset.is_none() && resume.is_some() {
+                "resumed"
+            } else {
+                "active"
+            },
+            true,
+        )
+    }
+
+    async fn force_redraw(&self) {
+        let cols = self.cols.load(Ordering::Relaxed);
+        let rows = self.rows.load(Ordering::Relaxed);
+        let _ = self
+            .writer
+            .window_change(cols.saturating_add(1), rows, 0, 0)
+            .await;
+        let _ = self.writer.window_change(cols, rows, 0, 0).await;
+    }
+
+    pub async fn resize(&self, cols: u32, rows: u32) {
+        let cols = cols.clamp(1, 1000);
+        let rows = rows.clamp(1, 1000);
+        self.cols.store(cols, Ordering::Relaxed);
+        self.rows.store(rows, Ordering::Relaxed);
+        if self.is_alive() {
+            let _ = self.writer.window_change(cols, rows, 0, 0).await;
+        }
+    }
+
+    /// Queue input with bounded backpressure. Chunks are `Bytes` slices of the
+    /// original payload, so a large paste is copied at most once.
+    pub async fn input(&self, data: Bytes, chunk_size: usize) -> bool {
+        if !self.is_alive() || data.is_empty() {
+            return self.is_alive();
+        }
+        self.touch();
+        let chunk_size = chunk_size.max(1024);
+        let mut offset = 0;
+        while offset < data.len() {
+            let end = (offset + chunk_size).min(data.len());
+            if self.input_tx.send(data.slice(offset..end)).await.is_err() {
+                return false;
+            }
+            offset = end;
+        }
+        true
+    }
+
+    pub async fn interrupt(&self) -> InterruptResult {
+        if !self.is_alive() {
+            return InterruptResult::Unknown;
+        }
+        let (reply, rx) = oneshot::channel();
+        let request = ControlRequest {
+            data: Bytes::from_static(b"\x03"),
+            reply,
+        };
+        if self.control_tx.try_send(request).is_err() {
+            return InterruptResult::Unknown;
+        }
+        match tokio::time::timeout(Duration::from_secs(3), rx).await {
+            Ok(Ok(status)) => {
+                if status == "sent" {
+                    InterruptResult::Sent
+                } else {
+                    InterruptResult::Queued
+                }
+            }
+            _ => InterruptResult::Queued,
+        }
+    }
+
+    /// Mark the session closed and notify the attached browser.
+    fn begin_close(&self, reason: &str) -> bool {
+        if !self.mark_closed() {
+            return false;
+        }
+        if let Some((_sid, socket)) = self.snapshot_attachment() {
+            let payload = ClosedPayload {
+                tab_id: &self.key.tab_id,
+                reason,
+            };
+            let _ = socket.emit("ssh:closed", &payload);
+        }
+        if let Some(abort) = self.writer_abort.get() {
+            abort.abort();
+        }
+        true
+    }
+
+    fn abort_all(&self) {
+        if let Some(abort) = self.reader_abort.get() {
+            abort.abort();
+        }
+        if let Some(abort) = self.writer_abort.get() {
+            abort.abort();
+        }
+    }
+}
+
+#[derive(Debug)]
+enum HostKeyCheck {
+    Outcome(VerifyOutcome),
+    Error(String),
+}
+
+/// Per-connection russh handler. The only job is host-key verification.
+pub struct ClientHandler {
+    store: Arc<HostKeyStore>,
+    host: String,
+    port: u16,
+    outcome: Arc<SyncMutex<Option<HostKeyCheck>>>,
+}
+
+impl client::Handler for ClientHandler {
+    type Error = russh::Error;
+
+    async fn check_server_key(
+        &mut self,
+        server_public_key: &russh::keys::PublicKeyOrCertificate,
+    ) -> Result<bool, Self::Error> {
+        match self
+            .store
+            .verify(&self.host, self.port, server_public_key)
+            .await
+        {
+            Ok(outcome) => {
+                let accept = matches!(
+                    outcome,
+                    VerifyOutcome::Accepted | VerifyOutcome::Recorded { .. }
+                );
+                *self.outcome.lock() = Some(HostKeyCheck::Outcome(outcome));
+                Ok(accept)
+            }
+            Err(err) => {
+                *self.outcome.lock() = Some(HostKeyCheck::Error(err.to_string()));
+                Ok(false)
+            }
+        }
+    }
+}
+
+struct PendingGuard<'a> {
+    pending: &'a SyncMutex<HashSet<SessionKey>>,
+    key: SessionKey,
+}
+
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        self.pending.lock().remove(&self.key);
+    }
+}
+
+pub struct SessionManager {
+    config: Arc<Config>,
+    store: Arc<HostKeyStore>,
+    _io: socketioxide::SocketIo,
+    sessions: DashMap<SessionKey, Arc<Session>>,
+    pending: SyncMutex<HashSet<SessionKey>>,
+    sid_map: DashMap<String, HashSet<SessionKey>>,
+    generation: AtomicU64,
+    sftp: std::sync::OnceLock<std::sync::Weak<SftpManager>>,
+    permits: Arc<Semaphore>,
+    shutting_down: AtomicBool,
+}
+
+impl SessionManager {
+    pub fn new(
+        config: Arc<Config>,
+        store: Arc<HostKeyStore>,
+        _io: socketioxide::SocketIo,
+    ) -> Arc<Self> {
+        let permits = Arc::new(Semaphore::new(config.max_sessions));
+        Arc::new(Self {
+            config,
+            store,
+            _io,
+            sessions: DashMap::new(),
+            pending: SyncMutex::new(HashSet::new()),
+            sid_map: DashMap::new(),
+            generation: AtomicU64::new(1),
+            sftp: std::sync::OnceLock::new(),
+            permits,
+            shutting_down: AtomicBool::new(false),
+        })
+    }
+
+    pub fn set_sftp_manager(&self, sftp: &Arc<SftpManager>) {
+        let _ = self.sftp.set(Arc::downgrade(sftp));
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.sessions.len()
+    }
+
+    pub fn get(&self, key: &SessionKey) -> Option<Arc<Session>> {
+        self.sessions.get(key).map(|entry| entry.clone())
+    }
+
+    pub fn sid_session_count(&self, sid: &str) -> usize {
+        self.sid_map.get(sid).map(|set| set.len()).unwrap_or(0)
+    }
+
+    fn next_generation(&self) -> u64 {
+        self.generation.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub fn unmap_sid(&self, sid: &str) {
+        if let Some((_, keys)) = self.sid_map.remove(sid) {
+            for key in keys {
+                if let Some(session) = self.get(&key) {
+                    session.detach(sid);
+                    session.touch();
+                }
+            }
+        }
+    }
+
+    fn note_sid(&self, sid: &str, key: &SessionKey) {
+        self.sid_map
+            .entry(sid.to_string())
+            .or_default()
+            .insert(key.clone());
+    }
+
+    /// Connect and register a fresh session. Errors are already user-facing.
+    pub async fn connect(
+        self: &Arc<Self>,
+        socket: &SocketRef,
+        req: ConnectRequest,
+    ) -> Result<Arc<Session>, SshFailure> {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err(SshFailure::new(
+                "server_shutting_down",
+                "The server is shutting down.",
+            ));
+        }
+        {
+            let mut pending = self.pending.lock();
+            if pending.contains(&req.key) {
+                return Err(SshFailure::new(
+                    "connect_in_progress",
+                    "Connection already in progress.",
+                ));
+            }
+            pending.insert(req.key.clone());
+        }
+        // The guard releases the in-progress key even if the browser
+        // disconnects and this future is cancelled mid-handshake.
+        let _pending = PendingGuard {
+            pending: &self.pending,
+            key: req.key.clone(),
+        };
+        let permit = match self.permits.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => return Err(SshFailure::capacity()),
+        };
+        self.connect_inner(socket, req.clone(), permit).await
+    }
+
+    async fn connect_inner(
+        self: &Arc<Self>,
+        socket: &SocketRef,
+        req: ConnectRequest,
+        permit: OwnedSemaphorePermit,
+    ) -> Result<Arc<Session>, SshFailure> {
+        // A reconnect creates a fresh shell; close any previous channel for
+        // this key first so output cannot interleave.
+        if let Some(previous) = self.sessions.remove(&req.key).map(|(_, value)| value) {
+            self.close_session_value(previous, "Session replaced by a new connection.")
+                .await;
+        }
+
+        let addrs = resolve_target(&req.host, req.port, self.config.allow_private_hosts).await?;
+        tracing::info!(key = %req.key, host = %req.host, port = req.port, "connecting");
+        let outcome = Arc::new(SyncMutex::new(None));
+        let mut last_error: Option<russh::Error> = None;
+        let mut handle = None;
+        for addr in addrs {
+            let config = client_config();
+            let handler = ClientHandler {
+                store: self.store.clone(),
+                host: req.host.clone(),
+                port: req.port,
+                outcome: outcome.clone(),
+            };
+            match tokio::time::timeout(
+                self.config.connect_timeout,
+                client::connect(Arc::new(config), addr, handler),
+            )
+            .await
+            {
+                Ok(Ok(value)) => {
+                    handle = Some(value);
+                    break;
+                }
+                Ok(Err(err)) => {
+                    let check = outcome.lock().take();
+                    if let Some(check) = check
+                        && !matches!(
+                            check,
+                            HostKeyCheck::Outcome(
+                                VerifyOutcome::Accepted | VerifyOutcome::Recorded { .. }
+                            )
+                        )
+                    {
+                        return Err(host_key_failure(check));
+                    }
+                    last_error = Some(err);
+                }
+                Err(_) => {
+                    last_error = Some(russh::Error::ConnectionTimeout);
+                }
+            }
+        }
+        let mut handle = match handle {
+            Some(handle) => handle,
+            None => {
+                let err = last_error.unwrap_or(russh::Error::ConnectionTimeout);
+                return Err(map_ssh_error(&err));
+            }
+        };
+
+        let auth = tokio::time::timeout(
+            self.config.connect_timeout,
+            handle.authenticate_password(req.username.clone(), req.password.as_str()),
+        )
+        .await;
+        match auth {
+            Ok(Ok(result)) if result.success() => {}
+            Ok(Ok(_)) => return Err(SshFailure::auth_failed()),
+            Ok(Err(err)) => return Err(map_ssh_error(&err)),
+            Err(_) => return Err(SshFailure::timeout()),
+        }
+
+        let (has_tmux, is_root) = if self.config.tmux == TmuxMode::Auto {
+            match tokio::time::timeout(Duration::from_secs(5), probe_remote(&handle)).await {
+                Ok(Ok(value)) => value,
+                _ => (false, false),
+            }
+        } else {
+            (false, false)
+        };
+
+        let (read_half, write_half) = if has_tmux && self.config.tmux == TmuxMode::Auto {
+            let name = tmux_name(&req.key);
+            open_tmux_channel(&handle, &name, req.cols, req.rows).await?
+        } else {
+            open_shell_channel(&handle, req.cols, req.rows).await?
+        };
+
+        let session = self
+            .register(
+                req,
+                Arc::new(handle),
+                read_half,
+                write_half,
+                is_root,
+                permit,
+            )
+            .await;
+        let sid = socket.id.to_string();
+        self.note_sid(&sid, &session.key);
+        let _ = session.restore(&sid, socket, None);
+        Ok(session)
+    }
+
+    /// Clone an existing shell onto a new tab using the same SSH transport.
+    pub async fn clone_session(
+        self: &Arc<Self>,
+        socket: &SocketRef,
+        key: SessionKey,
+        source_tab_id: &str,
+        cols: u32,
+        rows: u32,
+    ) -> Result<Arc<Session>, SshFailure> {
+        if self.sid_session_count(&socket.id.to_string()) >= self.config.max_sessions_per_sid {
+            return Err(SshFailure::session_limit());
+        }
+        let permit = match self.permits.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => return Err(SshFailure::capacity()),
+        };
+        let source_key = SessionKey::new(key.session_id.clone(), source_tab_id);
+        let source = self.get(&source_key).ok_or_else(|| {
+            SshFailure::new("clone_failed", "Source session is no longer active.")
+        })?;
+        if !source.is_alive() {
+            return Err(SshFailure::new(
+                "clone_failed",
+                "Source session is no longer active.",
+            ));
+        }
+        if let Some(previous) = self.sessions.remove(&key).map(|(_, value)| value) {
+            self.close_session_value(previous, "Session replaced by a clone.")
+                .await;
+        }
+        let (read_half, write_half) = open_shell_channel(&source.handle, cols, rows).await?;
+        let req = ConnectRequest {
+            key: key.clone(),
+            host: source.host.clone(),
+            port: source.port,
+            username: source.username.clone(),
+            password: Zeroizing::new(String::new()),
+            cols,
+            rows,
+        };
+        let session = self
+            .register(
+                req,
+                source.handle.clone(),
+                read_half,
+                write_half,
+                source.is_root,
+                permit,
+            )
+            .await;
+        let sid = socket.id.to_string();
+        self.note_sid(&sid, &key);
+        let _ = session.restore(&sid, socket, None);
+        Ok(session)
+    }
+
+    async fn register(
+        self: &Arc<Self>,
+        req: ConnectRequest,
+        handle: Arc<Handle<ClientHandler>>,
+        read_half: ChannelReadHalf,
+        write_half: ChannelWriteHalf<client::Msg>,
+        is_root: bool,
+        permit: OwnedSemaphorePermit,
+    ) -> Arc<Session> {
+        let output = OutputRing::new(self.config.replay_bytes);
+        let chunk_capacity = (self.config.input_queue_bytes / self.config.input_chunk_bytes).max(8);
+        let (input_tx, input_rx) = mpsc::channel(chunk_capacity);
+        let (control_tx, control_rx) = mpsc::channel(8);
+        let session = Arc::new(Session {
+            key: req.key.clone(),
+            host: req.host,
+            port: req.port,
+            username: req.username,
+            stream_id: random_token(18),
+            generation: self.next_generation(),
+            created_at: SystemTime::now(),
+            is_root,
+            cols: AtomicU32::new(req.cols.clamp(1, 1000)),
+            rows: AtomicU32::new(req.rows.clamp(1, 1000)),
+            last_activity: AtomicU64::new(now_unix()),
+            closed: AtomicBool::new(false),
+            handle,
+            writer: write_half,
+            output: SyncMutex::new(output),
+            input_tx,
+            control_tx,
+            attached: RwLock::new(None),
+            reader_abort: std::sync::OnceLock::new(),
+            writer_abort: std::sync::OnceLock::new(),
+            _permit: permit,
+        });
+        self.sessions.insert(req.key.clone(), session.clone());
+
+        let writer_session = session.clone();
+        let writer_task = tokio::spawn(async move {
+            write_loop(writer_session, input_rx, control_rx).await;
+        });
+        let _ = session.writer_abort.set(writer_task.abort_handle());
+
+        let reader_session = session.clone();
+        let manager = self.clone();
+        let key = req.key.clone();
+        let reader_task = tokio::spawn(async move {
+            manager.read_loop(reader_session, read_half, key).await;
+        });
+        let _ = session.reader_abort.set(reader_task.abort_handle());
+
+        tracing::info!(key = %session.key, stream = %session.stream_id, "session established");
+        session
+    }
+
+    async fn read_loop(
+        self: Arc<Self>,
+        session: Arc<Session>,
+        mut read_half: ChannelReadHalf,
+        key: SessionKey,
+    ) {
+        let mut reason = "Connection closed by remote host.";
+        loop {
+            match read_half.wait().await {
+                Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
+                    session.publish(data).await;
+                }
+                Some(ChannelMsg::ExitStatus { .. }) => {
+                    reason = "Connection closed by remote host.";
+                }
+                Some(ChannelMsg::Close) | None => break,
+                Some(_) => {}
+            }
+        }
+        self.finish_reader(&session, &key, reason).await;
+    }
+
+    async fn finish_reader(&self, session: &Arc<Session>, key: &SessionKey, reason: &str) {
+        let already_closed = !session.mark_closed();
+        if !already_closed && let Some((_sid, socket)) = session.snapshot_attachment() {
+            let payload = ClosedPayload {
+                tab_id: &session.key.tab_id,
+                reason,
+            };
+            let _ = socket.emit("ssh:closed", &payload);
+        }
+        if let Some(abort) = session.writer_abort.get() {
+            abort.abort();
+        }
+        let removed = self
+            .sessions
+            .remove(key)
+            .map(|(_, value)| value)
+            .filter(|value| Arc::ptr_eq(value, session));
+        if removed.is_some() || already_closed {
+            self.cleanup_sftp_for_session(session).await;
+        }
+    }
+
+    /// Explicit close from the browser or the server.
+    pub async fn close_session(&self, key: &SessionKey, reason: &str) -> bool {
+        let Some((_, session)) = self.sessions.remove(key) else {
+            return false;
+        };
+        self.close_session_value(session, reason).await;
+        true
+    }
+
+    async fn close_session_value(&self, session: Arc<Session>, reason: &str) {
+        if session.begin_close(reason) {
+            let _ = session.writer.eof().await;
+            let _ = session.writer.close().await;
+        }
+        self.cleanup_sftp_for_session(&session).await;
+        session.abort_all();
+    }
+
+    async fn cleanup_sftp_for_session(&self, session: &Session) {
+        if let Some(sftp) = self.sftp.get().and_then(std::sync::Weak::upgrade) {
+            let still_open = self
+                .sessions
+                .iter()
+                .any(|entry| entry.key().session_id == session.key.session_id);
+            if still_open {
+                sftp.close_for_source(&session.key.session_id, &session.key.tab_id)
+                    .await;
+            } else {
+                sftp.close_for_session(&session.key.session_id).await;
+            }
+        }
+    }
+
+    pub async fn restore(
+        &self,
+        sid: &str,
+        socket: &SocketRef,
+        key: &SessionKey,
+        resume: Option<(&str, u64)>,
+    ) -> &'static str {
+        let Some(session) = self.get(key) else {
+            return "dead";
+        };
+        if !session.is_alive() {
+            return "dead";
+        }
+        self.note_sid(sid, key);
+        let (status, _) = session.restore(sid, socket, resume);
+        if status == "active" {
+            session.force_redraw().await;
+        }
+        status
+    }
+
+    pub async fn resize(&self, key: &SessionKey, cols: u32, rows: u32) {
+        if let Some(session) = self.get(key) {
+            session.resize(cols, rows).await;
+        }
+    }
+
+    pub async fn interrupt(&self, key: &SessionKey) -> InterruptResult {
+        match self.get(key) {
+            Some(session) => session.interrupt().await,
+            None => InterruptResult::Unknown,
+        }
+    }
+
+    pub async fn input(&self, key: &SessionKey, data: Bytes) -> bool {
+        match self.get(key) {
+            Some(session) => session.input(data, self.config.input_chunk_bytes).await,
+            None => false,
+        }
+    }
+
+    /// Background keepalive and idle reaping. A single timer serves every
+    /// session; there is no task churn per connection beyond the reader/writer
+    /// pair that owns it.
+    pub async fn maintenance(self: Arc<Self>, mut shutdown: tokio::sync::watch::Receiver<bool>) {
+        let mut keepalive = tokio::time::interval(self.config.keepalive_interval);
+        keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut cleanup = tokio::time::interval(self.config.cleanup_interval);
+        cleanup.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = shutdown.changed() => break,
+                _ = keepalive.tick() => {
+                    let sessions: Vec<Arc<Session>> = self.sessions.iter().map(|e| e.value().clone()).collect();
+                    for session in sessions {
+                        if session.handle.is_closed() {
+                            self.close_session(&session.key, "SSH connection lost.").await;
+                            continue;
+                        }
+                        if session.handle.send_keepalive(true).await.is_err() {
+                            self.close_session(&session.key, "SSH keepalive failed.").await;
+                        }
+                    }
+                }
+                _ = cleanup.tick() => {
+                    let idle = self.config.idle_timeout;
+                    let expired: Vec<SessionKey> = self.sessions
+                        .iter()
+                        .filter(|entry| entry.value().idle_for() > idle)
+                        .map(|entry| entry.key().clone())
+                        .collect();
+                    for key in expired {
+                        self.close_session(&key, "Session expired after inactivity.").await;
+                    }
+                }
+            }
+        }
+    }
+
+    pub async fn shutdown(&self) {
+        self.shutting_down.store(true, Ordering::Release);
+        let keys: Vec<SessionKey> = self
+            .sessions
+            .iter()
+            .map(|entry| entry.key().clone())
+            .collect();
+        for key in keys {
+            self.close_session(&key, "Server shutting down.").await;
+        }
+    }
+}
+
+async fn write_loop(
+    session: Arc<Session>,
+    mut input_rx: mpsc::Receiver<Bytes>,
+    mut control_rx: mpsc::Receiver<ControlRequest>,
+) {
+    loop {
+        tokio::select! {
+            biased;
+            Some(request) = control_rx.recv() => {
+                match session.writer.data_bytes(request.data).await {
+                    Ok(()) => { let _ = request.reply.send("sent"); }
+                    Err(_) => { let _ = request.reply.send("unknown"); break; }
+                }
+            }
+            Some(data) = input_rx.recv() => {
+                if session.writer.data_bytes(data).await.is_err() {
+                    break;
+                }
+            }
+            else => break,
+        }
+    }
+    session.mark_closed();
+}
+
+const PROBE_COMMAND: &str =
+    "if command -v tmux >/dev/null 2>&1; then echo 1; else echo 0; fi; id -u";
+
+async fn probe_remote(handle: &Handle<ClientHandler>) -> anyhow::Result<(bool, bool)> {
+    let mut channel = handle
+        .channel_open_session()
+        .await
+        .context("opening probe channel")?;
+    channel
+        .exec(true, PROBE_COMMAND)
+        .await
+        .context("running probe")?;
+    let mut output = Vec::new();
+    loop {
+        match channel.wait().await {
+            Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
+                output.extend_from_slice(&data);
+                if output.len() > 4096 {
+                    break;
+                }
+            }
+            Some(ChannelMsg::ExitStatus { .. }) | Some(ChannelMsg::Close) | None => break,
+            Some(_) => {}
+        }
+    }
+    let _ = channel.close().await;
+    let text = String::from_utf8_lossy(&output);
+    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+    let has_tmux = lines.next().is_some_and(|line| line == "1");
+    let is_root = lines.next().and_then(|line| line.parse::<u32>().ok()) == Some(0);
+    Ok((has_tmux, is_root))
+}
+
+async fn open_shell_channel(
+    handle: &Handle<ClientHandler>,
+    cols: u32,
+    rows: u32,
+) -> Result<(ChannelReadHalf, ChannelWriteHalf<client::Msg>), SshFailure> {
+    let channel = handle
+        .channel_open_session()
+        .await
+        .map_err(|err| map_ssh_error(&err))?;
+    let _ = channel.set_env(false, "COLORTERM", "truecolor").await;
+    let _ = channel.set_env(false, "TERM", "xterm-256color").await;
+    channel
+        .request_pty(false, "xterm-256color", cols.max(1), rows.max(1), 0, 0, &[])
+        .await
+        .map_err(|err| map_ssh_error(&err))?;
+    channel
+        .request_shell(false)
+        .await
+        .map_err(|err| map_ssh_error(&err))?;
+    Ok(channel.split())
+}
+
+async fn open_tmux_channel(
+    handle: &Handle<ClientHandler>,
+    name: &str,
+    cols: u32,
+    rows: u32,
+) -> Result<(ChannelReadHalf, ChannelWriteHalf<client::Msg>), SshFailure> {
+    let channel = handle
+        .channel_open_session()
+        .await
+        .map_err(|err| map_ssh_error(&err))?;
+    let _ = channel.set_env(false, "COLORTERM", "truecolor").await;
+    let _ = channel.set_env(false, "TERM", "xterm-256color").await;
+    channel
+        .request_pty(false, "xterm-256color", cols.max(1), rows.max(1), 0, 0, &[])
+        .await
+        .map_err(|err| map_ssh_error(&err))?;
+    let command = format!(
+        "tmux has-session -t '{name}' 2>/dev/null || tmux new-session -d -s '{name}'; \
+         tmux set-option -t '{name}' status off; exec tmux attach-session -t '{name}'"
+    );
+    channel
+        .exec(false, command)
+        .await
+        .map_err(|err| map_ssh_error(&err))?;
+    Ok(channel.split())
+}
+
+fn tmux_name(key: &SessionKey) -> String {
+    let clean = |value: &str| -> String {
+        value
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .take(48)
+            .collect()
+    };
+    format!("sc_{}_{}", clean(&key.session_id), clean(&key.tab_id))
+}
+
+fn client_config() -> client::Config {
+    client::Config {
+        inactivity_timeout: None,
+        keepalive_interval: None,
+        nodelay: true,
+        window_size: 16 * 1024 * 1024,
+        maximum_packet_size: 32 * 1024,
+        channel_buffer_size: 128,
+        ..Default::default()
+    }
+}
+
+fn host_key_failure(check: HostKeyCheck) -> SshFailure {
+    match check {
+        HostKeyCheck::Outcome(VerifyOutcome::Mismatch {
+            expected,
+            got,
+            key_type,
+        }) => SshFailure::new(
+            "host_key_mismatch",
+            format!(
+                "Host key changed: expected {}, got {got} ({key_type}). If the host was rebuilt, \
+                 remove its entry from the torrus known_hosts store and reconnect.",
+                expected.join(" or ")
+            ),
+        ),
+        HostKeyCheck::Outcome(VerifyOutcome::Unknown {
+            fingerprint,
+            key_type,
+        }) => SshFailure::new(
+            "host_key_mismatch",
+            format!(
+                "Unknown host key ({key_type} {fingerprint}). Add it to the known_hosts store or set \
+                 TORRUS_SSH_HOST_KEY_POLICY=accept-new to record it on first use."
+            ),
+        ),
+        HostKeyCheck::Outcome(VerifyOutcome::Accepted | VerifyOutcome::Recorded { .. }) => {
+            SshFailure::new("ssh_error", "Host key verification failed.")
+        }
+        HostKeyCheck::Error(message) => SshFailure::new("host_key_mismatch", message),
+    }
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+/// Validate the query/payload identifiers before doing any work.
+pub fn parse_key(session_id: &str, tab_id: &str) -> Option<SessionKey> {
+    if valid_id(session_id) && valid_id(tab_id) {
+        Some(SessionKey::new(session_id, tab_id))
+    } else {
+        None
+    }
+}
+
+#[allow(dead_code)]
+fn _assert_send_sync() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<SessionManager>();
+    assert_send_sync::<Session>();
+}

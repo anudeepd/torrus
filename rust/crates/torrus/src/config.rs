@@ -1,0 +1,294 @@
+//! Runtime configuration.
+//!
+//! Every knob is an environment variable so the existing service units and
+//! container images keep working. CLI flags for the same values are applied on
+//! top by [`crate::cli`].
+
+use std::net::IpAddr;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use serde::Serialize;
+
+/// How tmux persistence is handled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TmuxMode {
+    /// Use tmux when the remote host has it.
+    Auto,
+    /// Never use tmux.
+    Off,
+}
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub bind_host: IpAddr,
+    pub bind_port: u16,
+    pub open_browser: bool,
+    pub tls_key: Option<PathBuf>,
+    pub tls_cert: Option<PathBuf>,
+    pub log_file: Option<PathBuf>,
+
+    pub allow_private_hosts: bool,
+    pub strict_host_keys: bool,
+    pub known_hosts: PathBuf,
+    pub tmux: TmuxMode,
+
+    pub replay_bytes: usize,
+    pub max_sessions: usize,
+    pub max_sessions_per_sid: usize,
+    pub max_sftp_batch_paths: usize,
+    pub idle_timeout: Duration,
+    pub keepalive_interval: Duration,
+    pub cleanup_interval: Duration,
+    pub connect_timeout: Duration,
+
+    pub input_queue_bytes: usize,
+    pub input_chunk_bytes: usize,
+
+    pub sftp_inline_max: u64,
+    pub bulk_zip_max: u64,
+    pub max_upload_bytes: u64,
+    pub upload_chunk_bytes: u64,
+    pub upload_concurrency: usize,
+    pub upload_session_ttl: Duration,
+    pub upload_max_sessions: usize,
+
+    pub socket_max_payload: u64,
+    pub dev_mode: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            bind_host: IpAddr::from([127, 0, 0, 1]),
+            bind_port: 8080,
+            open_browser: true,
+            tls_key: None,
+            tls_cert: None,
+            log_file: None,
+            allow_private_hosts: false,
+            strict_host_keys: false,
+            known_hosts: default_known_hosts(),
+            tmux: TmuxMode::Auto,
+            replay_bytes: 10 * 1024,
+            max_sessions: 1024,
+            max_sessions_per_sid: 20,
+            max_sftp_batch_paths: 500,
+            idle_timeout: Duration::from_secs(4 * 3600),
+            keepalive_interval: Duration::from_secs(30),
+            cleanup_interval: Duration::from_secs(300),
+            connect_timeout: Duration::from_secs(20),
+            input_queue_bytes: 1024 * 1024,
+            input_chunk_bytes: 32 * 1024,
+            sftp_inline_max: 5 * 1024 * 1024,
+            bulk_zip_max: 2 * 1024 * 1024 * 1024,
+            max_upload_bytes: 1024 * 1024 * 1024 * 1024,
+            upload_chunk_bytes: 32 * 1024 * 1024,
+            upload_concurrency: 4,
+            upload_session_ttl: Duration::from_secs(3600),
+            upload_max_sessions: 512,
+            socket_max_payload: 10 * 1024 * 1024,
+            dev_mode: false,
+        }
+    }
+}
+
+impl Config {
+    /// Read the environment. CLI overrides are applied afterwards by
+    /// [`Config::apply_cli`].
+    pub fn from_env() -> Self {
+        let mut cfg = Self::default();
+        cfg.bind_host = std::env::var("TORRUS_HOST")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(cfg.bind_host);
+        cfg.bind_port = env_u64("TORRUS_PORT", cfg.bind_port as u64)
+            .try_into()
+            .unwrap_or(cfg.bind_port);
+        cfg.open_browser = !env_flag("TORRUS_NO_BROWSER", false);
+        cfg.log_file = std::env::var_os("TORRUS_LOG_FILE").map(PathBuf::from);
+        cfg.allow_private_hosts = env_flag("TORRUS_ALLOW_PRIVATE_HOSTS", false)
+            || env_flag("TORRUS_ALLOW_PRIVATE_HOSTS_WITHOUT_LDAP", false);
+        cfg.strict_host_keys = std::env::var("TORRUS_SSH_HOST_KEY_POLICY")
+            .map(|v| v.trim().eq_ignore_ascii_case("strict"))
+            .unwrap_or(false);
+        if let Some(path) = std::env::var_os("TORRUS_SSH_KNOWN_HOSTS") {
+            cfg.known_hosts = PathBuf::from(path);
+        }
+        if std::env::var("TORRUS_TMUX")
+            .map(|v| v.trim().eq_ignore_ascii_case("off"))
+            .unwrap_or(false)
+        {
+            cfg.tmux = TmuxMode::Off;
+        }
+        cfg.dev_mode = env_flag("TORRUS_DEV", false);
+
+        cfg.replay_bytes = env_usize("TORRUS_REPLAY_BYTES", cfg.replay_bytes).max(1024);
+        cfg.max_sessions = env_usize("TORRUS_MAX_SSH_SESSIONS", cfg.max_sessions).max(1);
+        cfg.max_sessions_per_sid =
+            env_usize("TORRUS_MAX_SESSIONS_PER_SID", cfg.max_sessions_per_sid).max(1);
+        cfg.max_sftp_batch_paths =
+            env_usize("TORRUS_MAX_SFTP_BATCH_PATHS", cfg.max_sftp_batch_paths).max(1);
+        cfg.idle_timeout =
+            Duration::from_secs(env_u64("TORRUS_IDLE_TIMEOUT", cfg.idle_timeout.as_secs()).max(60));
+        cfg.keepalive_interval = Duration::from_secs(
+            env_u64(
+                "TORRUS_KEEPALIVE_INTERVAL",
+                cfg.keepalive_interval.as_secs(),
+            )
+            .max(5),
+        );
+        cfg.connect_timeout = Duration::from_secs(
+            env_u64("TORRUS_CONNECT_TIMEOUT", cfg.connect_timeout.as_secs()).max(1),
+        );
+        cfg.input_queue_bytes =
+            env_usize("TORRUS_INPUT_QUEUE_BYTES", cfg.input_queue_bytes).max(32 * 1024);
+        cfg.input_chunk_bytes = env_usize("TORRUS_INPUT_CHUNK_BYTES", cfg.input_chunk_bytes)
+            .clamp(1024, cfg.input_queue_bytes);
+
+        cfg.sftp_inline_max =
+            env_u64("TORRUS_SFTP_INLINE_MAX_BYTES", cfg.sftp_inline_max).max(1024);
+        cfg.bulk_zip_max = env_u64("TORRUS_BULK_ZIP_MAX_BYTES", cfg.bulk_zip_max).max(1024);
+        cfg.max_upload_bytes = env_u64("TORRUS_MAX_UPLOAD_BYTES", cfg.max_upload_bytes).max(1);
+        cfg.upload_chunk_bytes = env_u64("TORRUS_UPLOAD_CHUNK_BYTES", cfg.upload_chunk_bytes)
+            .clamp(1024 * 1024, 64 * 1024 * 1024);
+        cfg.upload_concurrency =
+            env_usize("TORRUS_UPLOAD_CONCURRENCY", cfg.upload_concurrency).clamp(1, 16);
+        cfg.upload_session_ttl = Duration::from_secs(
+            env_u64(
+                "TORRUS_UPLOAD_SESSION_TTL",
+                cfg.upload_session_ttl.as_secs(),
+            )
+            .max(60),
+        );
+        cfg.upload_max_sessions =
+            env_usize("TORRUS_UPLOAD_MAX_SESSIONS", cfg.upload_max_sessions).max(1);
+        cfg
+    }
+
+    pub fn apply_cli(
+        &mut self,
+        host: Option<IpAddr>,
+        port: Option<u16>,
+        no_browser: bool,
+        tls_key: Option<PathBuf>,
+        tls_cert: Option<PathBuf>,
+        log_file: Option<PathBuf>,
+    ) {
+        if let Some(host) = host {
+            self.bind_host = host;
+        }
+        if let Some(port) = port {
+            self.bind_port = port;
+        }
+        if no_browser {
+            self.open_browser = false;
+        }
+        if tls_key.is_some() {
+            self.tls_key = tls_key;
+        }
+        if tls_cert.is_some() {
+            self.tls_cert = tls_cert;
+        }
+        if log_file.is_some() {
+            self.log_file = log_file;
+        }
+    }
+
+    pub fn origin(&self) -> String {
+        let scheme = if self.tls_cert.is_some() {
+            "https"
+        } else {
+            "http"
+        };
+        let host = match self.bind_host {
+            IpAddr::V4(v4) if v4.is_unspecified() => "127.0.0.1".to_string(),
+            IpAddr::V6(v6) if v6.is_unspecified() => "[::1]".to_string(),
+            IpAddr::V6(v6) => format!("[{v6}]"),
+            IpAddr::V4(v4) => v4.to_string(),
+        };
+        format!("{scheme}://{host}:{}", self.bind_port)
+    }
+}
+
+/// Everything the frontend is allowed to know about server policy.
+#[derive(Debug, Serialize)]
+pub struct PublicConfig {
+    pub ldap_enabled: bool,
+    pub ldap_idle_timeout: u64,
+    pub is_admin: bool,
+    pub version: &'static str,
+}
+
+pub fn public_config() -> PublicConfig {
+    PublicConfig {
+        ldap_enabled: false,
+        ldap_idle_timeout: 0,
+        is_admin: false,
+        version: env!("CARGO_PKG_VERSION"),
+    }
+}
+
+fn default_known_hosts() -> PathBuf {
+    let base = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home_dir().join(".local").join("state"));
+    base.join("torrus").join("known_hosts")
+}
+
+pub fn home_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn env_flag(name: &str, default: bool) -> bool {
+    std::env::var(name)
+        .map(|raw| {
+            matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(default)
+}
+
+fn env_u64(name: &str, default: u64) -> u64 {
+    match std::env::var(name) {
+        Ok(raw) => raw.trim().parse().unwrap_or_else(|_| {
+            tracing::warn!(variable = name, value = %raw, "ignoring non-numeric environment value");
+            default
+        }),
+        Err(_) => default,
+    }
+}
+
+fn env_usize(name: &str, default: usize) -> usize {
+    env_u64(name, default as u64) as usize
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn origin_maps_wildcard_binds_to_loopback() {
+        let mut cfg = Config {
+            bind_host: IpAddr::from([0, 0, 0, 0]),
+            ..Config::default()
+        };
+        assert_eq!(cfg.origin(), "http://127.0.0.1:8080");
+        cfg.bind_host = "::".parse().unwrap();
+        assert_eq!(cfg.origin(), "http://[::1]:8080");
+        cfg.tls_cert = Some(PathBuf::from("cert.pem"));
+        assert!(cfg.origin().starts_with("https://"));
+    }
+
+    #[test]
+    fn defaults_are_bounded() {
+        let cfg = Config::default();
+        assert!(cfg.input_queue_bytes >= cfg.input_chunk_bytes);
+        assert!(cfg.replay_bytes >= 1024);
+        assert!(cfg.max_sessions > 0);
+    }
+}

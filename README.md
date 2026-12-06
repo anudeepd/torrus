@@ -6,6 +6,12 @@
 
 <p align="center">A web-based SSH terminal that works behind any reverse proxy. Install it, run it, use it.</p>
 
+> **Rust backend (branch `rust-rewrite`)**: the backend has been rewritten in
+> Rust with the existing frontend and wire protocol unchanged. See
+> [rust/README.md](rust/README.md) for the build, architecture, measured memory
+> and throughput, and the current LDAP/audit scope. The Python instructions
+> below still apply to the Python implementation.
+
 ## Features
 
 - **Web-based SSH terminal** with full xterm.js emulation
