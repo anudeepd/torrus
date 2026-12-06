@@ -126,6 +126,20 @@ const main = async () => {
   await echoed2
   console.log('post-resume input ok')
 
+  const reset = wait2(
+    'ssh:output',
+    p => p.tab_id === tab_id && p.reset === true,
+  )
+  socket2.emit('session:register', {
+    session_id,
+    tab_id,
+    resume: { stream: 'stale-stream', offset: 0 },
+  })
+  await reset
+  console.log('resume reset ok')
+
+  socket2.emit('ssh:disconnect', { session_id, tab_id })
+  await new Promise(resolve => setTimeout(resolve, 100))
   socket2.emit('ssh:disconnect', { session_id, tab_id })
   await new Promise(resolve => setTimeout(resolve, 200))
   socket2.close()
