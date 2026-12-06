@@ -85,6 +85,9 @@ const main = async () => {
   socket.emit('ssh:input', { session_id, tab_id: cloneTab, data: [104, 105] })
   socket.emit('terminal:resize', { session_id, tab_id: cloneTab, cols: 120, rows: 40 })
   socket.emit('ssh:interrupt', { session_id, tab_id: cloneTab })
+  const clonedAgain = waitFor('ssh:connected', p => p.tab_id === cloneTab)
+  socket.emit('ssh:clone', { session_id, source_tab_id, new_tab_id: cloneTab, cols: 100, rows: 30 })
+  await clonedAgain
   socket.emit('ssh:disconnect', { session_id, tab_id: cloneTab })
   console.log('ssh clone ok')
 

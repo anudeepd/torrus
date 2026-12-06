@@ -113,6 +113,12 @@ impl russh::server::Handler for Conn {
         self.shells.insert(channel);
         session.channel_success(channel)?;
         session.data(channel, b"mock-shell-ready\r\n".to_vec())?;
+        if fail("TORRUS_MOCK_CLOSE_SHELL") {
+            session.exit_status_request(channel, 0)?;
+            session.eof(channel)?;
+            session.close(channel)?;
+            return Ok(());
+        }
         if let Some(path) = self.stream_file.clone() {
             let Some(channel) = self.channels.lock().await.remove(&channel) else {
                 return Ok(());
