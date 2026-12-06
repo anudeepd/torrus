@@ -21,6 +21,25 @@ const assert = (condition, message) => {
 const unauthorized = await fetch(url + '/api/v1/sessions')
 assert(unauthorized.status === 401, `expected 401 without token, got ${unauthorized.status}`)
 
+// Lifecycle event stream. Keep it open across the key-auth session below.
+const eventController = new AbortController()
+const eventResponse = await fetch(`${url}/api/v1/events?token=${encodeURIComponent(token)}`, {
+  signal: eventController.signal,
+})
+assert(eventResponse.status === 200, `events stream failed ${eventResponse.status}`)
+const eventReader = eventResponse.body.getReader()
+const eventDecoder = new TextDecoder()
+let eventText = ''
+const eventPump = (async () => {
+  try {
+    for (;;) {
+      const { done, value } = await eventReader.read()
+      if (done) break
+      eventText += eventDecoder.decode(value, { stream: true })
+    }
+  } catch {}
+})()
+
 const created = await request('/api/v1/sessions', {
   method: 'POST',
   body: JSON.stringify({
@@ -80,6 +99,17 @@ await request(
   { method: 'DELETE' },
 )
 console.log('ssh key auth ok')
+
+for (let attempt = 0; attempt < 40; attempt += 1) {
+  if (eventText.includes('event: opened') && eventText.includes('event: closed')) break
+  await new Promise(resolve => setTimeout(resolve, 50))
+}
+await eventReader.cancel()
+eventController.abort()
+await eventPump
+assert(eventText.includes('event: opened'), `missing opened event: ${eventText}`)
+assert(eventText.includes('event: closed'), `missing closed event: ${eventText}`)
+console.log('agent event stream ok')
 
 const capture = await request(`/api/v1/sessions/${session_id}/${tab_id}/capture`)
 assert(capture.status === 200, `capture failed ${capture.status} ${capture.text}`)

@@ -31,7 +31,7 @@ use russh::keys::{
 use russh::{ChannelMsg, ChannelReadHalf, ChannelWriteHalf};
 use serde::Serialize;
 use socketioxide::extract::SocketRef;
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot};
 use tokio::task::AbortHandle;
 
 use crate::config::{Config, TmuxMode};
@@ -123,6 +123,15 @@ pub struct CaptureSnapshot {
     pub cols: u16,
     pub cursor_row: u16,
     pub cursor_col: u16,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SessionEvent {
+    pub kind: &'static str,
+    pub session_id: String,
+    pub tab_id: String,
+    pub stream_id: String,
+    pub at: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -561,12 +570,14 @@ pub struct SessionManager {
     generation: AtomicU64,
     sftp: std::sync::OnceLock<std::sync::Weak<SftpManager>>,
     permits: Arc<Semaphore>,
+    events: broadcast::Sender<SessionEvent>,
     shutting_down: AtomicBool,
 }
 
 impl SessionManager {
     pub fn new(config: Arc<Config>, store: Arc<HostKeyStore>) -> Arc<Self> {
         let permits = Arc::new(Semaphore::new(config.max_sessions));
+        let (events, _) = broadcast::channel(1024);
         Arc::new(Self {
             config,
             store,
@@ -576,6 +587,7 @@ impl SessionManager {
             generation: AtomicU64::new(1),
             sftp: std::sync::OnceLock::new(),
             permits,
+            events,
             shutting_down: AtomicBool::new(false),
         })
     }
@@ -586,6 +598,20 @@ impl SessionManager {
 
     pub fn active_count(&self) -> usize {
         self.sessions.len()
+    }
+
+    pub fn subscribe_events(&self) -> broadcast::Receiver<SessionEvent> {
+        self.events.subscribe()
+    }
+
+    fn emit_event(&self, kind: &'static str, session: &Session) {
+        let _ = self.events.send(SessionEvent {
+            kind,
+            session_id: session.key.session_id.clone(),
+            tab_id: session.key.tab_id.clone(),
+            stream_id: session.stream_id.clone(),
+            at: now_unix(),
+        });
     }
 
     pub fn get(&self, key: &SessionKey) -> Option<Arc<Session>> {
@@ -907,6 +933,7 @@ impl SessionManager {
             _permit: permit,
         });
         self.sessions.insert(req.key.clone(), session.clone());
+        self.emit_event("opened", &session);
 
         let writer_session = session.clone();
         let writer_task = tokio::spawn(async move {
@@ -951,6 +978,7 @@ impl SessionManager {
     async fn finish_reader(&self, session: &Arc<Session>, key: &SessionKey, reason: &str) {
         let already_closed = !session.mark_closed();
         if !already_closed {
+            self.emit_event("closed", session);
             let attached = std::mem::take(&mut *session.attached.write());
             for (_sid, socket) in attached {
                 let payload = ClosedPayload {
@@ -984,6 +1012,7 @@ impl SessionManager {
 
     async fn close_session_value(&self, session: Arc<Session>, reason: &str) {
         if session.begin_close(reason) {
+            self.emit_event("closed", &session);
             let _ = session.writer.eof().await;
             let _ = session.writer.close().await;
         }

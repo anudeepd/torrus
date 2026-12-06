@@ -80,7 +80,7 @@ impl Default for Config {
             tmux: TmuxMode::Auto,
             ssh_agent: true,
             ssh_identity_files: default_identity_files(),
-            replay_bytes: 10 * 1024,
+            replay_bytes: 64 * 1024,
             max_sessions: 1024,
             max_sessions_per_sid: 20,
             max_sftp_batch_paths: 500,
