@@ -180,6 +180,22 @@ const main = async () => {
   const badDelete = waitFor('sftp:delete:result', p => p.tab_id === tab_id)
   socket.emit('sftp:delete', { session_id, tab_id, paths: [dir + '/missing-delete-' + suffix] })
   assert((await badDelete).ok === false, 'missing delete should fail')
+  const singularDelete = waitFor('sftp:delete:result', p => p.tab_id === tab_id)
+  socket.emit('sftp:delete', { session_id, tab_id, path: dir + '/missing-singular-' + suffix })
+  assert((await singularDelete).ok === false, 'singular missing delete should fail')
+  const tooManyDelete = waitFor('sftp:error', p => p.tab_id === tab_id)
+  socket.emit('sftp:delete', {
+    session_id,
+    tab_id,
+    paths: Array.from({ length: 501 }, (_, index) => dir + '/missing-' + index),
+  })
+  assert((await tooManyDelete).code === 'too_many_paths', 'too many delete should fail')
+  const missingDownload = waitFor('sftp:error', p => p.tab_id === tab_id)
+  socket.emit('sftp:download', { session_id, tab_id, path: dir + '/missing-download-' + suffix })
+  assert((await missingDownload).code, 'missing download should fail')
+  const stringChmod = waitFor('sftp:chmod:result', p => p.tab_id === tab_id)
+  socket.emit('sftp:chmod', { session_id, tab_id, path: dir + '/renamed-' + suffix + '.txt', mode: 'bad' })
+  assert((await stringChmod).ok === false, 'string chmod should fail')
   console.log('sftp validation errors ok')
 
   // Upload a 300 KiB body through the real chunked protocol.
@@ -295,6 +311,22 @@ const main = async () => {
   )
   console.log('upload resume/duplicate ok')
 
+  const emptyBulk = await fetch(`${url}/sftp/bulk-download`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ session_id, tab_id, paths: [] }),
+  })
+  assert(emptyBulk.status === 400, `empty bulk status ${emptyBulk.status}`)
+  const tooManyBulk = await fetch(`${url}/sftp/bulk-download`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      session_id,
+      tab_id,
+      paths: Array.from({ length: 501 }, (_, index) => dir + '/missing-' + index),
+    }),
+  })
+  assert(tooManyBulk.status === 400, `too-many bulk status ${tooManyBulk.status}`)
   const bulk = await fetch(`${url}/sftp/bulk-download`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
