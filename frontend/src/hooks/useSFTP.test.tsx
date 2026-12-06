@@ -1072,10 +1072,12 @@ describe('useSFTP', () => {
       error: 'Not permitted',
     })
 
-    act(() => result.current.retryUpload(useSFTPStore.getState().transfers[0].id))
-    await vi.waitFor(() =>
-      expect(useSFTPStore.getState().transfers[0].status).toBe('error'),
-    )
+    await act(async () => {
+      result.current.retryUpload(useSFTPStore.getState().transfers[0].id)
+      await vi.waitFor(() =>
+        expect(useSFTPStore.getState().transfers[0].status).toBe('error'),
+      )
+    })
   })
 
   it('times out folder creation and leaves no upload queued', async () => {

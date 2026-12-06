@@ -1,5 +1,10 @@
 import { vi } from 'vitest'
+import { MotionGlobalConfig } from 'motion/react'
 import '@testing-library/jest-dom/vitest'
+
+// Resolve motion animations synchronously in tests; otherwise their rAF
+// updates land after the test assertion and trigger React act warnings.
+MotionGlobalConfig.skipAnimations = true
 
 // Mock localStorage and sessionStorage for zustand persist middleware
 const mockStorage: Record<string, string> = {}

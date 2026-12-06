@@ -29,8 +29,10 @@ function setTabs(tabs = useTerminalStore.getState().tabs) {
 
 afterEach(() => {
   state.throwFor = ''
-  useLayoutStore.setState({ root: null, focusedTabId: null, dragTabId: null })
-  useTerminalStore.setState({ tabs: [], activeTabId: null })
+  act(() => {
+    useLayoutStore.setState({ root: null, focusedTabId: null, dragTabId: null })
+    useTerminalStore.setState({ tabs: [], activeTabId: null })
+  })
   vi.restoreAllMocks()
 })
 
