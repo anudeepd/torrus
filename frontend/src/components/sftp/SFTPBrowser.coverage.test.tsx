@@ -96,8 +96,10 @@ function renderBrowser(overrides: Record<string, unknown> = {}) {
   const socket = createMockSocket()
   const view = render(<BrowserHarness socket={socket as unknown as Socket} />)
   const update = (patch: Record<string, unknown>) => {
-    Object.assign(hook.state, patch)
-    view.rerender(<BrowserHarness socket={socket as unknown as Socket} />)
+    act(() => {
+      Object.assign(hook.state, patch)
+      view.rerender(<BrowserHarness socket={socket as unknown as Socket} />)
+    })
   }
   return { socket, view, state: hook.state, update }
 }
@@ -593,9 +595,9 @@ describe('SFTPBrowser coverage', () => {
     expect(screen.queryByText('Zipping 2 files…')).not.toBeInTheDocument()
   })
 
-  it('removes completed transfer entries after their retention window', () => {
+  it('removes completed transfer entries after their retention window', async () => {
     vi.useFakeTimers()
-    useSFTPStore.setState({
+    act(() => useSFTPStore.setState({
       transfers: [{
         id: 'done-1',
         tabId,
@@ -607,14 +609,14 @@ describe('SFTPBrowser coverage', () => {
         total: 10,
         startedAt: Date.now(),
       }],
-    })
+    }))
     const removeTransfer = vi.spyOn(useSFTPStore.getState(), 'removeTransfer')
     const { view } = renderBrowser()
 
-    act(() => vi.advanceTimersByTime(5_000))
+    await act(async () => { vi.advanceTimersByTime(5_000) })
     expect(removeTransfer).toHaveBeenCalledWith('done-1')
 
-    useSFTPStore.setState({
+    act(() => useSFTPStore.setState({
       transfers: [{
         id: 'done-2',
         tabId,
@@ -626,10 +628,10 @@ describe('SFTPBrowser coverage', () => {
         total: 10,
         startedAt: Date.now(),
       }],
-    })
-    view.rerender(
+    }))
+    act(() => view.rerender(
       <SFTPBrowser tabId={tabId} sourceTabId="terminal-tab" socket={createMockSocket() as unknown as Socket} />,
-    )
+    ))
     act(() => {
       useSFTPStore.setState({ transfers: [] })
       view.rerender(
@@ -638,7 +640,7 @@ describe('SFTPBrowser coverage', () => {
     })
     act(() => vi.advanceTimersByTime(5_000))
     expect(removeTransfer).not.toHaveBeenCalledWith('done-2')
-    view.unmount()
+    act(() => view.unmount())
   })
 
   it('renders loading, empty, success, and context vibration states', () => {
@@ -690,7 +692,7 @@ describe('SFTPBrowser coverage', () => {
       path: '/var/log/special',
       mode: 0o101001,
     }
-    const { state } = renderBrowser({ entries: [sparse, uidOnly, groupOnly, special, { ...sparse, name: 'sparse' }] })
+    const { state } = renderBrowser({ entries: [sparse, uidOnly, groupOnly, special, { ...sparse, name: 'sparse-2', path: '/var/log/sparse-2' }] })
 
     expect(screen.getByRole('option', { name: /uid-only.*owner 5/ })).toBeInTheDocument()
     expect(screen.getByRole('option', { name: /group-only.*owner -/ })).toBeInTheDocument()
@@ -846,7 +848,7 @@ describe('SFTPBrowser coverage', () => {
     expect(state.clearNotice).toHaveBeenCalledOnce()
   })
 
-  it('does not schedule a second removal timer for an already tracked transfer', () => {
+  it('does not schedule a second removal timer for an already tracked transfer', async () => {
     vi.useFakeTimers()
     const transfer = {
       id: 'done-1',
@@ -859,12 +861,12 @@ describe('SFTPBrowser coverage', () => {
       total: 10,
       startedAt: Date.now(),
     }
-    useSFTPStore.setState({ transfers: [transfer] })
+    act(() => useSFTPStore.setState({ transfers: [transfer] }))
     const removeTransfer = vi.spyOn(useSFTPStore.getState(), 'removeTransfer')
     const { view } = renderBrowser()
-    useSFTPStore.setState({ transfers: [{ ...transfer }] })
-    view.rerender(<BrowserHarness socket={createMockSocket() as unknown as Socket} />)
-    act(() => vi.advanceTimersByTime(5_000))
+    act(() => useSFTPStore.setState({ transfers: [{ ...transfer }] }))
+    act(() => view.rerender(<BrowserHarness socket={createMockSocket() as unknown as Socket} />))
+    await act(async () => { vi.advanceTimersByTime(5_000) })
     expect(removeTransfer).toHaveBeenCalledWith('done-1')
   })
 
