@@ -94,6 +94,10 @@ const keyCreated = await request('/api/v1/sessions', {
   }),
 })
 assert(keyCreated.status === 200, `key auth failed ${keyCreated.status} ${keyCreated.text}`)
+const disabledCapture = await request(
+  `/api/v1/sessions/${keyCreated.json.session_id}/${keyCreated.json.tab_id}/capture`,
+)
+assert(disabledCapture.status === 409, `expected disabled capture, got ${disabledCapture.status}`)
 await request(
   `/api/v1/sessions/${keyCreated.json.session_id}/${keyCreated.json.tab_id}`,
   { method: 'DELETE' },
@@ -137,6 +141,17 @@ console.log('server-side capture ok')
 const waited = await request(`/api/v1/sessions/${session_id}/${tab_id}/wait?timeout_ms=100`, { method: 'POST' })
 assert(waited.status === 200 && waited.json.closed === false, `unexpected wait: ${waited.text}`)
 console.log('wait ok')
+
+const reset = await request(`/api/v1/sessions/${session_id}/${tab_id}/output?offset=999999`)
+assert(reset.status === 200 && reset.json.reset === true, `expected reset snapshot: ${reset.text}`)
+const resized = await request(`/api/v1/sessions/${session_id}/${tab_id}/resize`, {
+  method: 'POST',
+  body: JSON.stringify({ cols: 120, rows: 40 }),
+})
+assert(resized.status === 200, `resize failed ${resized.text}`)
+const interrupted = await request(`/api/v1/sessions/${session_id}/${tab_id}/interrupt`, { method: 'POST' })
+assert(interrupted.status === 200, `interrupt failed ${interrupted.text}`)
+console.log('reset/resize/interrupt ok')
 
 const deleted = await request(`/api/v1/sessions/${session_id}/${tab_id}`, { method: 'DELETE' })
 assert(deleted.status === 200, `delete failed ${deleted.status} ${deleted.text}`)

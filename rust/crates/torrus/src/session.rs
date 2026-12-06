@@ -1606,6 +1606,7 @@ fn _assert_send_sync() {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::config::Config;
@@ -1782,6 +1783,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn proxy_jump_is_refused_explicitly() {
+        let dir = tempfile::tempdir().unwrap();
+        let ssh = dir.path().join("ssh_config");
+        std::fs::write(&ssh, "Host proxy.test\n  ProxyJump jump.example\n").unwrap();
+        let config = Config {
+            known_hosts: dir.path().join("known_hosts"),
+            sessions_file: dir.path().join("sessions.json"),
+            ssh_config: ssh,
+            connect_timeout: std::time::Duration::from_secs(1),
+            ..Config::default()
+        };
+        let config = Arc::new(config);
+        let store = Arc::new(HostKeyStore::new(config.known_hosts.clone(), false));
+        let manager = SessionManager::new(config, store);
+        let error = manager
+            .connect_api(request("proxy", "proxy.test"))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.code, "proxy_jump_unsupported");
+    }
+
+    #[tokio::test]
+    async fn capacity_is_reported_when_no_permits_remain() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            known_hosts: dir.path().join("known_hosts"),
+            sessions_file: dir.path().join("sessions.json"),
+            max_sessions: 0,
+            ..Config::default()
+        };
+        let config = Arc::new(config);
+        let store = Arc::new(HostKeyStore::new(config.known_hosts.clone(), false));
+        let manager = SessionManager::new(config, store);
+        let error = manager
+            .connect_api(request("capacity", "1.1.1.1"))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.code, "capacity_reached");
+    }
+
+    #[tokio::test]
     async fn duplicate_pending_connections_are_rejected() {
         let (manager, _dir) = manager();
         let first = {
@@ -1808,6 +1852,40 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[test]
+    fn host_key_failures_have_stable_messages() {
+        let mismatch = host_key_failure(HostKeyCheck::Outcome(VerifyOutcome::Mismatch {
+            expected: vec!["a".to_string(), "b".to_string()],
+            got: "c".to_string(),
+            key_type: "ssh-ed25519".to_string(),
+        }));
+        assert_eq!(mismatch.code, "host_key_mismatch");
+        assert!(mismatch.message.contains("a or b"));
+        let unknown = host_key_failure(HostKeyCheck::Outcome(VerifyOutcome::Unknown {
+            fingerprint: "fp".to_string(),
+            key_type: "ssh-ed25519".to_string(),
+        }));
+        assert!(unknown.message.contains("Unknown host key"));
+        let accepted = host_key_failure(HostKeyCheck::Outcome(VerifyOutcome::Accepted));
+        assert_eq!(accepted.code, "ssh_error");
+        let recorded = host_key_failure(HostKeyCheck::Outcome(VerifyOutcome::Recorded {
+            fingerprint: "fp".to_string(),
+        }));
+        assert_eq!(recorded.code, "ssh_error");
+        let error = host_key_failure(HostKeyCheck::Error("boom".to_string()));
+        assert_eq!(error.code, "host_key_mismatch");
+        assert_eq!(error.message, "boom");
+    }
+
+    #[test]
+    fn tmux_names_are_bounded_and_sanitized() {
+        let name = tmux_name(&SessionKey::new("a-b/c.d", "e f"));
+        assert_eq!(name, "sc_abcd_ef");
+        let long = tmux_name(&SessionKey::new("x".repeat(80), "y".repeat(80)));
+        assert!(long.len() <= 3 + 48 + 1 + 48);
+        assert!(long.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
     }
 
     #[test]

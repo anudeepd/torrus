@@ -55,9 +55,10 @@ impl OutputRing {
         let mut retained: u64 = self.chunks.iter().map(|c| c.len() as u64).sum();
         while retained > self.capacity as u64 {
             let excess = retained - self.capacity as u64;
-            let Some(front) = self.chunks.front_mut() else {
-                break;
-            };
+            let front = self
+                .chunks
+                .front_mut()
+                .expect("retained bytes always have a chunk");
             if front.len() as u64 <= excess {
                 retained -= front.len() as u64;
                 self.chunks.pop_front();
@@ -158,6 +159,7 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

@@ -14,7 +14,9 @@ use anyhow::Context as _;
 use base64::Engine as _;
 use hmac::{Hmac, Mac};
 use russh::keys::PublicKeyOrCertificate;
-use russh::keys::{HashAlg, PublicKey, ssh_key};
+use russh::keys::{HashAlg, PublicKey};
+#[cfg(test)]
+use russh::keys::ssh_key;
 use sha1::Sha1;
 use tokio::io::AsyncWriteExt as _;
 
@@ -121,7 +123,6 @@ impl HostKeyStore {
             port,
             key_type,
             fingerprint,
-            store = %self.path.display(),
             "recording new SSH host key on first use"
         );
         Ok(VerifyOutcome::Recorded { fingerprint })
@@ -153,12 +154,15 @@ impl HostKeyStore {
     ) -> anyhow::Result<()> {
         let _guard = self.write_lock.lock().await;
         let host_field = store_host(host, port);
-        if let Some(parent) = self.path.parent() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .with_context(|| format!("creating {}", parent.display()))?;
-            set_mode(parent, 0o700).await;
-        }
+        let parent = self
+            .path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        tokio::fs::create_dir_all(parent)
+            .await
+            .with_context(|| format!("creating {}", parent.display()))?;
+        set_mode(parent, 0o700).await;
         let mut file = tokio::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -224,10 +228,7 @@ fn parse_known_hosts(text: &str) -> Vec<KnownEntry> {
             continue;
         }
         let mut fields = line.split_whitespace();
-        let mut first = match fields.next() {
-            Some(value) => value,
-            None => continue,
-        };
+        let mut first = fields.next().expect("non-empty known_hosts line");
         let mut revoked = false;
         if first.starts_with('@') {
             match first {
@@ -312,10 +313,7 @@ fn hashed_pattern_matches(pattern: &str, host: &str) -> bool {
         Ok(value) => value,
         Err(_) => return false,
     };
-    let mut mac = match HmacSha1::new_from_slice(&salt) {
-        Ok(mac) => mac,
-        Err(_) => return false,
-    };
+    let mut mac = HmacSha1::new_from_slice(&salt).expect("HMAC accepts any key length");
     mac.update(host.as_bytes());
     mac.verify_slice(&expected).is_ok()
 }
@@ -369,12 +367,8 @@ pub fn known_fingerprints(path: &Path, host: &str, port: u16) -> BTreeSet<String
         .collect()
 }
 
-// Keep the `ssh_key` import meaningful on all supported versions of russh.
-const _: fn() = || {
-    let _ = std::mem::size_of::<ssh_key::PublicKey>();
-};
-
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 
@@ -553,6 +547,53 @@ example.com ssh-ed25519 AAAA
     #[test]
     fn malformed_hashed_pattern_helper_is_rejected() {
         assert!(!hashed_pattern_matches("|2|salt|hash", "example.com"));
+    }
+
+    #[test]
+    fn known_fingerprints_handles_missing_and_unmatched_files() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(known_fingerprints(&dir.path().join("missing"), "host", 22).is_empty());
+        let path = dir.path().join("known_hosts");
+        std::fs::write(&path, "other.test ssh-ed25519 AAAA\n").unwrap();
+        assert!(known_fingerprints(&path, "host.test", 22).is_empty());
+    }
+
+    #[test]
+    fn certificate_public_keys_are_extracted() {
+        use rand010::SeedableRng as _;
+        let mut rng = rand010::rngs::StdRng::try_from_rng(&mut rand010::rngs::SysRng).unwrap();
+        let private =
+            ssh_key::PrivateKey::random(&mut rng, ssh_key::Algorithm::Ed25519).unwrap();
+        let mut builder = ssh_key::certificate::Builder::new(
+            [0u8; 16],
+            private.public_key().key_data().clone(),
+            0,
+            u64::MAX,
+        )
+        .unwrap();
+        builder.valid_principal("user").unwrap();
+        let cert = builder.sign(&private).unwrap();
+        let key = PublicKeyOrCertificate::Certificate(cert);
+        assert_eq!(public_key_of(&key).algorithm(), private.public_key().algorithm());
+    }
+
+    #[tokio::test]
+    async fn record_creates_nested_parent_directories() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("nested").join("state");
+        std::fs::create_dir_all(&parent).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let store = HostKeyStore::new(parent.join("known_hosts"), false);
+        let key = random_key();
+        assert!(matches!(
+            store.verify("nested.test", 22, &key).await.unwrap(),
+            VerifyOutcome::Recorded { .. }
+        ));
+        assert_eq!(
+            std::fs::metadata(&parent).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
     }
 
     #[test]

@@ -57,10 +57,6 @@ pub struct SftpTab {
 }
 
 impl SftpTab {
-    pub fn client(&self) -> &Arc<SftpSession> {
-        &self.client
-    }
-
     pub fn cwd(&self) -> String {
         self.cwd.read().clone()
     }
@@ -171,11 +167,6 @@ impl SftpManager {
     pub fn get_checked(&self, tab_id: &str, expected_session_id: &str) -> Option<Arc<SftpTab>> {
         self.get(tab_id)
             .filter(|tab| tab.session_id == expected_session_id)
-    }
-
-    pub fn source_tab_id(&self, tab_id: &str, expected_session_id: &str) -> Option<String> {
-        self.get_checked(tab_id, expected_session_id)
-            .map(|tab| tab.source_tab_id.clone())
     }
 
     pub async fn open(
@@ -341,33 +332,6 @@ impl SftpManager {
             path: resolved,
             size: data.len() as u64,
             data_base64: base64::engine::general_purpose::STANDARD.encode(data),
-        })
-    }
-
-    pub async fn prepare_download(
-        &self,
-        tab_id: &str,
-        path: &str,
-    ) -> Result<PreparedDownload, SftpError> {
-        let tab = self
-            .get(tab_id)
-            .ok_or_else(|| SftpError::new("PERMISSION_DENIED", "SFTP tab is not available."))?;
-        let _guard = tab.op_lock.lock().await;
-        let resolved = tab.resolve(path);
-        let metadata = tab
-            .client
-            .metadata(&resolved)
-            .await
-            .map_err(|err| map_sftp_error(err, &resolved))?;
-        if metadata.is_dir() {
-            return Err(SftpError::failed(format!(
-                "Cannot download directory: {resolved}"
-            )));
-        }
-        Ok(PreparedDownload {
-            name: basename(&resolved),
-            path: resolved,
-            size: metadata.size.unwrap_or(0),
         })
     }
 
@@ -990,12 +954,6 @@ pub fn attachment_disposition(name: &str) -> String {
     format!("attachment; filename*=UTF-8''{encoded}")
 }
 
-/// Byte counter shared by the upload engine (kept here so both modules agree
-/// on what a remote staging file looks like).
-pub fn ensure_remote_directory(path: &str) -> String {
-    dirname(path)
-}
-
 /// A small alias used by tests and the upload engine.
 pub type SftpClient = SftpSession;
 
@@ -1003,6 +961,7 @@ pub type SftpClient = SftpSession;
 const _: fn(Bytes) = |_| {};
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 
@@ -1013,6 +972,12 @@ mod tests {
         assert_eq!(users.get(&65534).map(String::as_str), Some("nobody"));
         let groups = parse_group("wheel:x:0:root\nbad\ndocker:x:999:\n");
         assert_eq!(groups.get(&999).map(String::as_str), Some("docker"));
+    }
+
+    #[test]
+    fn account_parsers_skip_empty_comments_and_invalid_ids() {
+        assert!(parse_passwd("\n# comment\nroot:x:bad\n").is_empty());
+        assert!(parse_group("\n# comment\nroot:x:bad\n").is_empty());
     }
 
     #[test]
@@ -1050,8 +1015,6 @@ mod tests {
 
     #[test]
     fn directory_helpers_cover_edge_cases() {
-        assert_eq!(ensure_remote_directory("/a/b.txt"), "/a");
-        assert_eq!(ensure_remote_directory("b.txt"), ".");
         assert_eq!(path_ancestors("/a/b/c"), vec!["/a", "/a/b", "/a/b/c"]);
         assert_eq!(path_ancestors_within("/a/b", "/a"), vec!["/a/b"]);
         assert_eq!(path_ancestors_within("/a", "/a"), Vec::<String>::new());
@@ -1071,7 +1034,6 @@ mod tests {
         let (manager, _dir) = manager();
         assert!(manager.get("missing").is_none());
         assert!(manager.get_checked("missing", "session").is_none());
-        assert!(manager.source_tab_id("missing", "session").is_none());
         manager.close_tab("missing").await;
         manager.close_for_source("session", "missing").await;
         manager.close_for_session("session").await;
@@ -1083,15 +1045,6 @@ mod tests {
         assert_eq!(
             manager
                 .inline_download("missing", "x")
-                .await
-                .err()
-                .unwrap()
-                .code,
-            "PERMISSION_DENIED"
-        );
-        assert_eq!(
-            manager
-                .prepare_download("missing", "x")
                 .await
                 .err()
                 .unwrap()
