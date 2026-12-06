@@ -106,9 +106,9 @@ server.
 
 | Metric | Torrus | Ghostty 1.4.0 | Rex 1.0.1 |
 |---|---:|---:|---:|
-| Idle RSS | **4.9 MiB** (server) | 120.7 MiB (app; +9.8 MiB login child) | 45.1 MiB (server, no sessions) |
-| Peak RSS while streaming 256 MiB | **10.2 MiB** | 172.9 MiB | 116.4 MiB |
-| 256 MiB output ingestion | **316–322 MiB/s** | 211–215 MiB/s (includes render) | 353–371 MiB/s (no GUI client) |
+| Idle RSS | **4.9 MiB** (server) | 130.5 MiB (120.7 app + 9.8 login child) | 226.3 MiB (171.5 app + 54.8 server) |
+| Peak RSS while streaming 256 MiB | **10.2 MiB** (server) | 172.9 MiB (app) | 358.6 MiB (238.2 app + 120.4 server) |
+| 256 MiB output ingestion | **316–322 MiB/s** (server/WebSocket drain, no xterm) | 211–215 MiB/s (app, full render) | 247.8 MiB/s (app + server, full client) |
 | Startup to ready/command | **11 ms** (`/healthz`) | 228–237 ms warm; 554 ms cold | 57 ms (server listening) |
 | Install footprint | **11 MB binary** | 67 MB app (43 MB binary) | 114 MB app (35 MB binary) |
 
@@ -121,13 +121,21 @@ How each was measured:
 - **Ghostty**: `open -na Ghostty.app --args --initial-command=<script>`, where
   the script does `cat payload` and writes high-resolution timestamps around
   it. RSS is sampled from the `ghostty` process while the same script runs.
-- **Rex**: `rex new` for a session, then three
+- **Rex, headless server**: `rex new` for a session, then three
   `rex run -s <id> --shell=none --wait -- /bin/sh -c 'cat payload'` runs.
-  RSS is sampled from the Rex server process; no Rex GUI client is attached.
+  RSS is sampled from the Rex server process; the GUI client is closed.
+  Throughput: 353–371 MiB/s, peak 116.4 MiB.
+- **Rex, app attached**: launch `/Applications/Rex.app`, then run the same
+  `rex run --wait` command against its session and sample both the `Rex` app
+  and `rex server` processes. Throughput: 247.8 MiB/s; peak app 238.2 MiB plus
+  server 120.4 MiB.
 
-Interpretation: Torrus is competitive on raw server-side output throughput
-(within the same range as a local multiplexer server) while using roughly a
-tenth of the memory and starting an order of magnitude faster. Ghostty remains
-the better local rendering experience because it is a native GPU terminal; that
-is outside Torrus's job. A browser xterm.js client will add its own rendering
-CPU and tab memory, which this table does not include.
+Interpretation: Torrus’s server pipeline is the fastest of the three on raw
+output ingestion, but it does no terminal emulation; Ghostty and Rex are
+rendering their client surfaces. With a GUI attached, Rex is 247.8 MiB/s and
+Ghostty 211–215 MiB/s, while Torrus’s server is 316–322 MiB/s with no xterm
+client. Torrus uses roughly a tenth of the memory of the headless Rex server
+and starts about five times faster; a browser xterm.js client will add its own
+rendering CPU and tab memory, which this table does not include. Ghostty remains
+the better local rendering experience because it is a native GPU terminal;
+that is outside Torrus’s job.
