@@ -18,11 +18,9 @@ ps -o rss= -p $!
 | Build | RSS |
 |---|---:|
 | Rust release, no sessions | 4,896 KiB (~4.78 MiB) |
-| Python 0.2.66, no sessions | 74,368 KiB (~72.6 MiB) |
 
-Both were measured one second after startup, before any browser connected. The
-Rust binary embeds the frontend; the Python process had already imported
-FastAPI, Uvicorn, Socket.IO, Paramiko and the ASGI stack.
+Measured one second after startup, before any browser connected. The binary
+embeds the frontend.
 
 ## Terminal throughput
 
@@ -37,13 +35,11 @@ node rust/scripts/throughput.mjs http://127.0.0.1:18090 12270 1048576
 | Build | 1 MiB echo | Throughput |
 |---|---:|---:|
 | Rust release | 0.014 s | 71.4 MiB/s (71–77 across runs) |
-| Python 0.2.66 | 0.204 s | 4.9 MiB/s |
 
 This exercises the whole path: Socket.IO framing, the session input queue, SSH
 channel writes, the remote echo, SSH channel reads, the replay ring, and binary
 Socket.IO output. The mock echoes synchronously and is not representative of a
-real PTY's line discipline; the relative difference comes mostly from moving
-off Paramiko's thread pool and the per-chunk `bytearray` copy.
+real PTY's line discipline.
 
 ## Per-session budget
 
@@ -77,8 +73,8 @@ falls out of the 64 KiB window.
 
 ## Why the shape is different
 
-- **No blocking channel reads.** Paramiko needs a worker parked on each idle
-  session read; the Rust reader is an async future.
+- **No blocking channel reads.** An idle session parks an async read future
+  instead of a worker thread.
 - **Zero-copy output.** `bytes::Bytes` chunks are stored and sliced by
   reference. Replay and live emission share the same allocation.
 - **Bounded everywhere.** Input, replay, socket output, sessions and uploads

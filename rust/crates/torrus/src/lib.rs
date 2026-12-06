@@ -1,9 +1,9 @@
 //! Torrus: a web-based SSH terminal.
 //!
-//! The Rust server keeps the browser protocol stable (Socket.IO event names,
-//! HTTP endpoints and static shell) while replacing the Python runtime with one
-//! async task per SSH direction, zero-copy output buffers, and a bounded
-//! resource budget for every session and transfer.
+//! The server keeps the browser protocol stable (Socket.IO event names, HTTP
+//! endpoints and static shell) while using one async task per SSH direction,
+//! zero-copy output buffers, and a bounded resource budget for every session
+//! and transfer.
 
 pub mod config;
 pub mod error;

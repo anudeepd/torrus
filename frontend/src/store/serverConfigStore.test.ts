@@ -8,7 +8,7 @@ describe('useServerConfigStore', () => {
     vi.resetModules()
   })
 
-  it('redirects to LDAPGate when config loading gets a 401', async () => {
+  it('redirects to the LDAP login page when config loading gets a 401', async () => {
     const redirectToLdapLogin = vi.fn()
     vi.doMock('@/utils/authRedirect', () => ({ redirectToLdapLogin }))
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(

@@ -66,7 +66,7 @@ pub fn as_bool(value: Option<&Value>) -> bool {
     }
 }
 
-/// Resolve a remote POSIX path exactly like the Python server:
+/// Resolve a remote POSIX path:
 /// `~` expands to the SFTP home, absolute paths stay absolute, relative paths
 /// resolve against the tab's current directory, and `.`/`..` collapse.
 pub fn resolve_remote_path(cwd: &str, raw: &str, home: &str) -> String {
@@ -147,8 +147,7 @@ pub fn dirname(path: &str) -> String {
     }
 }
 
-/// Make archive names unique using the same `"name (2).ext"` convention as the
-/// Python server.
+/// Make archive names unique using the `"name (2).ext"` convention.
 pub fn dedupe_arcname(arcname: &str, taken: &mut std::collections::HashSet<String>) -> String {
     if taken.insert(arcname.to_string()) {
         return arcname.to_string();
@@ -175,8 +174,8 @@ pub fn dedupe_arcname(arcname: &str, taken: &mut std::collections::HashSet<Strin
     }
 }
 
-/// True when an IP is not reachable from the public internet. Matches the
-/// Python guard, including RFC 6598 shared space.
+/// True when an IP is not reachable from the public internet, including
+/// RFC 6598 shared space.
 pub fn is_non_public_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
@@ -228,7 +227,7 @@ mod tests {
     }
 
     #[test]
-    fn paths_match_python_normpath() {
+    fn paths_match_posix_normpath() {
         assert_eq!(resolve_remote_path("/home/me", ".", "/home/me"), "/home/me");
         assert_eq!(
             resolve_remote_path("/home/me", "~/x", "/home/me"),

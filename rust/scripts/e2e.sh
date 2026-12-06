@@ -27,6 +27,10 @@ cleanup() {
 }
 trap cleanup EXIT
 
+json_field() {
+  node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(String(JSON.parse(s)[process.argv[1]])))' "$1"
+}
+
 start_torrus() {
   TORRUS_SSH_KNOWN_HOSTS="$WORK/known_hosts" \
   TORRUS_ALLOW_PRIVATE_HOSTS=true \
@@ -146,8 +150,8 @@ start_mock "$SSH_PORT_A"
 CREATE=$(curl -fsS "http://127.0.0.1:$WEB_PORT/api/v1/sessions" \
   -H "Authorization: Bearer test-token" -H 'Content-Type: application/json' \
   -d "{\"host\":\"127.0.0.1\",\"port\":$SSH_PORT_A,\"username\":\"tester\",\"cols\":80,\"rows\":24,\"capture\":false}")
-SID=$(printf '%s' "$CREATE" | python3 -c 'import json,sys; print(json.load(sys.stdin)["session_id"])')
-TAB=$(printf '%s' "$CREATE" | python3 -c 'import json,sys; print(json.load(sys.stdin)["tab_id"])')
+SID=$(printf '%s' "$CREATE" | json_field session_id)
+TAB=$(printf '%s' "$CREATE" | json_field tab_id)
 [[ -s "$WORK/sessions.json" ]] || { echo "sessions file not written" >&2; exit 1; }
 grep -q "$SID" "$WORK/sessions.json" || { echo "session descriptor missing" >&2; exit 1; }
 stop_torrus

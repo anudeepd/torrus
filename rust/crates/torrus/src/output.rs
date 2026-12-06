@@ -103,9 +103,9 @@ impl OutputRing {
 }
 
 /// Remove orphaned alternate-screen content from a truncated replay buffer.
-/// Mirrors the Python implementation: if the retained bytes start inside an
-/// alt-screen session, everything up to the last unmatched exit is dropped so
-/// a fresh terminal does not paint vim/top contents onto the main screen.
+/// If the retained bytes start inside an alt-screen session, everything up to
+/// the last unmatched exit is dropped so a fresh terminal does not paint
+/// vim/top contents onto the main screen.
 pub fn sanitize_replay(buf: &[u8]) -> Bytes {
     const ENTERS: [&[u8]; 3] = [b"\x1b[?1049h", b"\x1b[?47h", b"\x1b[?1047h"];
     const EXITS: [&[u8]; 3] = [b"\x1b[?1049l", b"\x1b[?47l", b"\x1b[?1047l"];

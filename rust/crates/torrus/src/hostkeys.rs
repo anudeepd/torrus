@@ -136,8 +136,7 @@ impl HostKeyStore {
                 Ok(text) => entries.extend(parse_known_hosts(&text)),
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                 Err(err) => {
-                    // A malformed or unreadable store must not abort a connect;
-                    // the Python server behaves the same way.
+                    // A malformed or unreadable store must not abort a connect.
                     tracing::warn!(path = %path.display(), error = %err, "could not read known_hosts store");
                 }
             }
