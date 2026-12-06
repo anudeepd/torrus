@@ -1,3 +1,5 @@
+#![cfg_attr(coverage, feature(coverage_attribute))]
+
 use std::net::IpAddr;
 use std::path::PathBuf;
 
@@ -120,6 +122,7 @@ fn init_logging(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

@@ -214,6 +214,7 @@ pub fn is_non_public_ip(ip: IpAddr) -> bool {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

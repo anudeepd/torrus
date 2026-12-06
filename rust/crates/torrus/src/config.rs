@@ -334,6 +334,7 @@ fn env_usize(name: &str, default: usize) -> usize {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use std::ffi::OsString;

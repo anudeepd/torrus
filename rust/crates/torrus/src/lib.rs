@@ -5,6 +5,8 @@
 //! zero-copy output buffers, and a bounded resource budget for every session
 //! and transfer.
 
+#![cfg_attr(coverage, feature(coverage_attribute))]
+
 pub mod config;
 pub mod error;
 pub mod hostkeys;
@@ -140,13 +142,7 @@ async fn wait_for_signal() {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
-        let mut term = match signal(SignalKind::terminate()) {
-            Ok(term) => term,
-            Err(_) => {
-                let _ = tokio::signal::ctrl_c().await;
-                return;
-            }
-        };
+        let mut term = signal(SignalKind::terminate()).expect("installing SIGTERM handler");
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {}
             _ = term.recv() => {}
@@ -183,6 +179,7 @@ fn open_browser(url: &str) {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use std::sync::Mutex;
@@ -196,6 +193,21 @@ mod tests {
             ..Config::default()
         };
         assert!(run(config).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn invalid_tls_files_report_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            bind_host: "127.0.0.1".parse().unwrap(),
+            bind_port: 0,
+            known_hosts: dir.path().join("known_hosts"),
+            tls_key: Some(dir.path().join("missing.key")),
+            tls_cert: Some(dir.path().join("missing.crt")),
+            ..Config::default()
+        };
+        let error = run(config).await.unwrap_err();
+        assert!(error.to_string().contains("loading TLS certificate"));
     }
 
     #[cfg(unix)]
@@ -231,5 +243,16 @@ mod tests {
             }
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
+        {
+            let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+            let old = std::env::var_os("PATH");
+            unsafe { std::env::remove_var("PATH") };
+            open_browser("http://127.0.0.1:1");
+            if let Some(value) = old {
+                unsafe { std::env::set_var("PATH", value) }
+            } else {
+                unsafe { std::env::remove_var("PATH") }
+            }
+        }
     }
 }

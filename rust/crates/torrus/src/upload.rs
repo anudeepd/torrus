@@ -653,6 +653,7 @@ fn unix_now() -> u64 {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 
@@ -667,6 +668,15 @@ mod tests {
         assert_eq!(ranges.missing(40), vec![(20, 30)]);
         assert_eq!(ranges.total(), 30);
         assert!(!ranges.covers(40));
+    }
+
+    #[test]
+    fn empty_ranges_are_ignored() {
+        let mut ranges = RangeTracker::default();
+        ranges.add(5, 5);
+        ranges.add(10, 9);
+        assert_eq!(ranges.total(), 0);
+        assert_eq!(ranges.to_json(), Vec::<(u64, u64)>::new());
     }
 
     #[test]

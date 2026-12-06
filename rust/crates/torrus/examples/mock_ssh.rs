@@ -19,6 +19,10 @@ use russh_sftp::protocol::{
 };
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
+fn fail(name: &str) -> bool {
+    std::env::var_os(name).is_some()
+}
+
 #[derive(Clone)]
 struct Server {
     root: Option<PathBuf>,
@@ -52,6 +56,12 @@ impl russh::server::Handler for Conn {
     type Error = russh::Error;
 
     async fn auth_password(&mut self, _user: &str, _password: &str) -> Result<Auth, Self::Error> {
+        if fail("TORRUS_MOCK_AUTH_FAIL") || fail("TORRUS_MOCK_PASSWORD_FAIL") {
+            return Ok(Auth::Reject {
+                proceed_with_methods: None,
+                partial_success: false,
+            });
+        }
         Ok(Auth::Accept)
     }
 
@@ -60,6 +70,12 @@ impl russh::server::Handler for Conn {
         _user: &str,
         _key: russh::server::VerifiedPublicKey<'_>,
     ) -> Result<Auth, Self::Error> {
+        if fail("TORRUS_MOCK_AUTH_FAIL") {
+            return Ok(Auth::Reject {
+                proceed_with_methods: None,
+                partial_success: false,
+            });
+        }
         Ok(Auth::Accept)
     }
 
@@ -131,8 +147,13 @@ impl russh::server::Handler for Conn {
     ) -> Result<(), Self::Error> {
         session.channel_success(channel)?;
         self.probes.insert(channel);
-        if String::from_utf8_lossy(data).contains("id -u") {
-            session.data(channel, b"0\n1000\n".to_vec())?;
+        let command = String::from_utf8_lossy(data);
+        if !fail("TORRUS_MOCK_NO_PROBE") {
+            if command.contains("command -v tmux") && fail("TORRUS_MOCK_TMUX") {
+                session.data(channel, b"1\n1000\n".to_vec())?;
+            } else if command.contains("id -u") {
+                session.data(channel, b"0\n1000\n".to_vec())?;
+            }
         }
         session.exit_status_request(channel, 0)?;
         session.eof(channel)?;
@@ -184,7 +205,7 @@ impl russh::server::Handler for Conn {
         name: &str,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        if name != "sftp" {
+        if name != "sftp" || fail("TORRUS_MOCK_NO_SFTP") {
             session.channel_failure(channel_id)?;
             return Ok(());
         }
@@ -241,7 +262,12 @@ impl SftpSession {
         let path = if path.is_empty() || path == "." || path == "/" {
             self.root.clone()
         } else if path.starts_with('/') {
-            PathBuf::from(path)
+            let absolute = PathBuf::from(path);
+            if absolute.starts_with(&self.root) {
+                absolute
+            } else {
+                self.root.join(path.trim_start_matches('/'))
+            }
         } else {
             self.root.join(path)
         };
@@ -329,6 +355,9 @@ impl russh_sftp::server::Handler for SftpSession {
     }
 
     async fn stat(&mut self, id: u32, path: SftpString) -> Result<Attrs, Self::Error> {
+        if fail("TORRUS_MOCK_FAIL_STAT") {
+            return Err(StatusCode::Failure);
+        }
         let path = self.resolve(&path)?;
         let meta = tokio::fs::metadata(&path)
             .await
@@ -340,6 +369,9 @@ impl russh_sftp::server::Handler for SftpSession {
     }
 
     async fn lstat(&mut self, id: u32, path: SftpString) -> Result<Attrs, Self::Error> {
+        if fail("TORRUS_MOCK_FAIL_STAT") {
+            return Err(StatusCode::Failure);
+        }
         let path = self.resolve(&path)?;
         Ok(Attrs {
             id,
@@ -354,6 +386,9 @@ impl russh_sftp::server::Handler for SftpSession {
         pflags: OpenFlags,
         attrs: FileAttributes,
     ) -> Result<Handle, Self::Error> {
+        if fail("TORRUS_MOCK_FAIL_OPEN") {
+            return Err(StatusCode::Failure);
+        }
         let path = self.resolve(&filename)?;
         let mut options = tokio::fs::OpenOptions::new();
         options.read(pflags.contains(OpenFlags::READ));
@@ -396,6 +431,9 @@ impl russh_sftp::server::Handler for SftpSession {
         offset: u64,
         len: u32,
     ) -> Result<Data, Self::Error> {
+        if fail("TORRUS_MOCK_FAIL_READ") {
+            return Err(StatusCode::Failure);
+        }
         let key = handle_key(&handle);
         let Some(HandleKind::File { file, .. }) = self.handles.get_mut(key.as_str()) else {
             return Err(StatusCode::Failure);
@@ -419,6 +457,9 @@ impl russh_sftp::server::Handler for SftpSession {
         offset: u64,
         data: Vec<u8>,
     ) -> Result<Status, Self::Error> {
+        if fail("TORRUS_MOCK_FAIL_WRITE") {
+            return Err(StatusCode::Failure);
+        }
         let key = handle_key(&handle);
         let Some(HandleKind::File { file, .. }) = self.handles.get_mut(key.as_str()) else {
             return Err(StatusCode::Failure);
@@ -450,6 +491,9 @@ impl russh_sftp::server::Handler for SftpSession {
         path: SftpString,
         attrs: FileAttributes,
     ) -> Result<Status, Self::Error> {
+        if fail("TORRUS_MOCK_FAIL_SETSTAT") {
+            return Err(StatusCode::Failure);
+        }
         let path = self.resolve(&path)?;
         apply_attrs(&path, &attrs).await?;
         Ok(ok_status(id))
@@ -461,6 +505,9 @@ impl russh_sftp::server::Handler for SftpSession {
         handle: SftpHandle,
         attrs: FileAttributes,
     ) -> Result<Status, Self::Error> {
+        if fail("TORRUS_MOCK_FAIL_SETSTAT") {
+            return Err(StatusCode::Failure);
+        }
         let key = handle_key(&handle);
         let Some(HandleKind::File { path, .. }) = self.handles.get(key.as_str()) else {
             return Err(StatusCode::Failure);
@@ -471,6 +518,9 @@ impl russh_sftp::server::Handler for SftpSession {
     }
 
     async fn opendir(&mut self, id: u32, path: SftpString) -> Result<Handle, Self::Error> {
+        if fail("TORRUS_MOCK_FAIL_READDIR") {
+            return Err(StatusCode::Failure);
+        }
         let path = self.resolve(&path)?;
         let mut reader = tokio::fs::read_dir(&path)
             .await
@@ -481,7 +531,7 @@ impl russh_sftp::server::Handler for SftpSession {
             })?;
         let mut entries = Vec::new();
         while let Some(entry) = reader.next_entry().await.map_err(|_| StatusCode::Failure)? {
-            if let Ok(meta) = entry.metadata().await {
+            if let Ok(meta) = std::fs::symlink_metadata(entry.path()) {
                 entries.push((entry.file_name().to_string_lossy().into_owned(), meta));
             }
         }
@@ -516,6 +566,9 @@ impl russh_sftp::server::Handler for SftpSession {
     }
 
     async fn remove(&mut self, id: u32, filename: SftpString) -> Result<Status, Self::Error> {
+        if fail("TORRUS_MOCK_FAIL_REMOVE") {
+            return Err(StatusCode::Failure);
+        }
         let path = self.resolve(&filename)?;
         tokio::fs::remove_file(&path)
             .await
@@ -529,6 +582,9 @@ impl russh_sftp::server::Handler for SftpSession {
         path: SftpString,
         attrs: FileAttributes,
     ) -> Result<Status, Self::Error> {
+        if fail("TORRUS_MOCK_FAIL_MKDIR") {
+            return Err(StatusCode::Failure);
+        }
         let path = self.resolve(&path)?;
         std::fs::create_dir(&path).map_err(|_| StatusCode::Failure)?;
         apply_attrs(&path, &attrs).await?;
@@ -536,6 +592,9 @@ impl russh_sftp::server::Handler for SftpSession {
     }
 
     async fn rmdir(&mut self, id: u32, path: SftpString) -> Result<Status, Self::Error> {
+        if fail("TORRUS_MOCK_FAIL_REMOVE") {
+            return Err(StatusCode::Failure);
+        }
         let path = self.resolve(&path)?;
         std::fs::remove_dir(&path).map_err(|_| StatusCode::Failure)?;
         Ok(ok_status(id))
@@ -547,8 +606,14 @@ impl russh_sftp::server::Handler for SftpSession {
         oldpath: SftpString,
         newpath: SftpString,
     ) -> Result<Status, Self::Error> {
+        if fail("TORRUS_MOCK_FAIL_RENAME") {
+            return Err(StatusCode::Failure);
+        }
         let old = self.resolve(&oldpath)?;
         let new = self.resolve(&newpath)?;
+        if fail("TORRUS_MOCK_RENAME_EXISTING_FAIL") && new.exists() {
+            return Err(StatusCode::Failure);
+        }
         std::fs::rename(&old, &new).map_err(|_| StatusCode::Failure)?;
         Ok(ok_status(id))
     }

@@ -70,3 +70,6 @@ tower = { version = "0.5", features = ["util"] }
 [[bench]]
 name = "buffers"
 harness = false
+
+[lints.rust]
+unexpected_cfgs = "allow"

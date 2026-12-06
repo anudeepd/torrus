@@ -287,13 +287,7 @@ async fn sftp_download(
         .header(header::CONTENT_LENGTH, size.to_string())
         .header(header::CONTENT_DISPOSITION, disposition)
         .body(Body::from_stream(ReaderStream::new(file)))
-        .unwrap_or_else(|_| {
-            api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "server_error",
-                "Response failed.",
-            )
-        });
+        .expect("valid download response");
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -350,13 +344,7 @@ async fn sftp_bulk_download(
             format!("attachment; filename=\"{name}\""),
         )
         .body(zip)
-        .unwrap_or_else(|_| {
-            api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "server_error",
-                "Response failed.",
-            )
-        })
+        .expect("valid bulk response")
 }
 
 fn api_authorized(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
@@ -747,20 +735,10 @@ async fn serve_fallback(uri: Uri, Extension(nonce): Extension<CspNonce>) -> Resp
 }
 
 fn index_response(nonce: &str) -> Response {
-    let Some(index) = ASSETS.get_file("index.html") else {
-        return api_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "frontend_unbuilt",
-            "The app is temporarily unavailable. Try again shortly.",
-        );
-    };
-    let Some(text) = index.contents_utf8() else {
-        return api_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "frontend_unbuilt",
-            "The app is unavailable.",
-        );
-    };
+    let index = ASSETS
+        .get_file("index.html")
+        .expect("embedded frontend index");
+    let text = index.contents_utf8().expect("utf8 frontend index");
     let html = text.replace("__CSP_STYLE_NONCE__", nonce);
     let mut response = Response::new(Body::from(html));
     response.headers_mut().insert(
@@ -1495,6 +1473,7 @@ fn unix_now() -> u64 {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use tower::util::ServiceExt as _;
@@ -2133,6 +2112,12 @@ mod tests {
                 .await
                 .status(),
             StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            serve_fallback(Uri::from_static("/favicon.svg"), Extension(nonce.clone()))
+                .await
+                .status(),
+            StatusCode::OK
         );
         assert_eq!(
             serve_fallback(

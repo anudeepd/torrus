@@ -175,6 +175,7 @@ pub fn map_ssh_error(err: &russh::Error) -> SshFailure {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 
