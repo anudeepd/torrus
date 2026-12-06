@@ -37,6 +37,8 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Test
         run: cargo test --all-targets
+      - name: Check LDAP feature
+        run: cargo check --features ldap
       - name: Build release
         run: cargo build --release -p torrus
 
