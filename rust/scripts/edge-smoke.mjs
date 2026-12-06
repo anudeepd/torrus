@@ -130,7 +130,15 @@ const main = async () => {
     socket.emit('ssh:interrupt', { session_id, tab_id: source_tab_id })
     const firstOpen = await openSftp()
     assert(firstOpen.ok, `sftp open failed: ${JSON.stringify(firstOpen)}`)
+    const dir = firstOpen.path.replace(/\/$/, '')
+    const streaming = await fetch(`${url}/sftp/bulk-download`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ session_id, tab_id, paths: [dir + '/large.bin'] }),
+    })
+    await new Promise(resolve => setTimeout(resolve, 100))
     const replaced = await openSftp()
+    if (streaming.body) await streaming.body.cancel()
     assert(replaced.ok, 'sftp replace failed')
     const cloned = waitFor('ssh:connected', p => p.tab_id === 'edge-clone')
     socket.emit('ssh:clone', {
@@ -155,7 +163,7 @@ const main = async () => {
     const bulk = await fetch(`${url}/sftp/bulk-download`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ session_id, tab_id, paths: [dir, dir + '/sub', dir + '/many'] }),
+      body: JSON.stringify({ session_id, tab_id, paths: [dir, dir + '/sub', dir + '/many', dir + '/hello.txt', dir + '/hello.txt'] }),
     })
     if (mode === 'bulk-limit') {
       assert(bulk.status === 413, `expected archive limit, got ${bulk.status}`)
@@ -197,16 +205,35 @@ const main = async () => {
     const put = await putUpload(session_id, tab_id, id, 0, Buffer.from('slow'))
     assert(put.response.ok, `put failed ${put.text}`)
     const completing = completeUpload(session_id, tab_id, id)
+    const competing = completeUpload(session_id, tab_id, id)
     await new Promise(resolve => setTimeout(resolve, 150))
     const closing = await request(`/_upload/${id}?session_id=${session_id}&tab_id=${tab_id}`)
     assert(closing.response.ok, `status while completing failed: ${closing.response.status}`)
     const latePut = await putUpload(session_id, tab_id, id, 0, Buffer.from('s'))
     assert(latePut.response.status === 409, `expected late put conflict, got ${latePut.response.status}`)
-    const complete = await completing
+    const [complete, other] = await Promise.all([completing, competing])
     assert(complete.response.ok, `complete failed ${complete.text}`)
+    assert(other.response.status === 409, `expected competing complete conflict, got ${other.response.status}`)
     disconnect()
     console.log('edge upload ok')
-  } else if (mode === 'upload-fsync' || mode === 'upload-posix') {
+  } else if (mode === 'upload-params') {
+    const result = await connect()
+    assert(result.ok, `connect failed: ${JSON.stringify(result)}`)
+    const open = await openSftp()
+    assert(open.ok, 'open failed')
+    const dir = open.path.replace(/\/$/, '')
+    const id = await initUpload(session_id, tab_id, dir, 'params.bin', 4)
+    const noParams = await fetch(`${url}/_upload/${id}`)
+    assert(noParams.status === 404, `expected missing params 404, got ${noParams.status}`)
+    const halfParams = await fetch(`${url}/_upload/${id}?session_id=${session_id}`)
+    assert(halfParams.status === 404, `expected half params 404, got ${halfParams.status}`)
+    const cancelled = await request(`/_upload/${id}?session_id=${session_id}&tab_id=${tab_id}`, {
+      method: 'DELETE',
+    })
+    assert(cancelled.response.ok, `cancel failed ${cancelled.text}`)
+    disconnect()
+    console.log('edge upload params ok')
+  } else if (mode === 'upload-fsync' || mode === 'upload-posix' || mode === 'upload-posix-fail') {
     const result = await connect()
     assert(result.ok, `connect failed: ${JSON.stringify(result)}`)
     const open = await openSftp()
@@ -296,6 +323,107 @@ const main = async () => {
     assert(status.response.status === 404, `expected swept upload, got ${status.response.status}`)
     disconnect()
     console.log('edge upload sweep ok')
+  } else if (mode === 'listing-no-size') {
+    const result = await connect()
+    assert(result.ok, `connect failed: ${JSON.stringify(result)}`)
+    const open = await openSftp()
+    assert(open.ok, `open failed: ${JSON.stringify(open)}`)
+    assert(
+      open.entries.some(entry => entry.name === 'link.txt' && entry.type === 'symlink'),
+      'symlink entry missing',
+    )
+    disconnect()
+    console.log('edge listing no-size ok')
+  } else if (mode === 'sftp-reopen') {
+    const result = await connect()
+    assert(result.ok, `connect failed: ${JSON.stringify(result)}`)
+    const first = await openSftp()
+    assert(first.ok, `open failed: ${JSON.stringify(first)}`)
+    const second = await openSftp()
+    assert(second.ok, `reopen failed: ${JSON.stringify(second)}`)
+    disconnect()
+    console.log('edge sftp reopen ok')
+  } else if (mode === 'stall' || mode === 'drop-data') {
+    const result = await connect()
+    assert(result.ok, `connect failed: ${JSON.stringify(result)}`)
+    const interrupter = io(url, { transports: ['websocket'], reconnection: false, timeout: 8000 })
+    await new Promise((resolve, reject) => {
+      interrupter.once('connect', resolve)
+      interrupter.once('connect_error', reject)
+    })
+    if (mode === 'stall') {
+      const big = 'a'.repeat(8 * 1024 * 1024)
+      socket.emit('ssh:input', { session_id, tab_id: source_tab_id, data: big })
+      await new Promise(resolve => setTimeout(resolve, 100))
+    } else {
+      socket.emit('ssh:input', { session_id, tab_id: source_tab_id, data: 'drop' })
+      await new Promise(resolve => setTimeout(resolve, 50))
+      socket.emit('ssh:input', {
+        session_id,
+        tab_id: source_tab_id,
+        data: 'b'.repeat(1024 * 1024),
+      })
+    }
+    for (let index = 0; index < 12; index += 1) {
+      interrupter.emit('ssh:interrupt', { session_id, tab_id: source_tab_id })
+    }
+    if (mode === 'stall') {
+      const closer = io(url, { transports: ['websocket'], reconnection: false, timeout: 8000 })
+      await new Promise((resolve, reject) => {
+        closer.once('connect', resolve)
+        closer.once('connect_error', reject)
+      })
+      await new Promise(resolve => setTimeout(resolve, 400))
+      closer.emit('ssh:disconnect', { session_id, tab_id: source_tab_id })
+      await new Promise(resolve => setTimeout(resolve, 1200))
+      closer.close()
+    } else {
+      await new Promise(resolve => setTimeout(resolve, 1500))
+    }
+    interrupter.close()
+    console.log(`edge ${mode} ok`)
+  } else if (mode === 'id-cert-ok') {
+    const result = await connect(source_tab_id, session_id, '')
+    assert(result.ok, `expected certificate auth success, got ${JSON.stringify(result)}`)
+    disconnect()
+    console.log('edge id-cert-ok ok')
+  } else if (mode === 'clone-capacity') {
+    const first = await connect('clone-one', 'clone-a')
+    assert(first.ok, `first connect failed: ${JSON.stringify(first)}`)
+    const pending = connect('clone-pending', 'clone-b')
+    await new Promise(resolve => setTimeout(resolve, 250))
+    const cloneError = waitFor('ssh:error', p => p.tab_id === 'clone-new')
+    socket.emit('ssh:clone', {
+      session_id: 'clone-a',
+      source_tab_id: 'clone-one',
+      new_tab_id: 'clone-new',
+    })
+    const clone = await cloneError
+    assert(clone.code === 'capacity_reached', `expected clone capacity, got ${JSON.stringify(clone)}`)
+    await pending
+    disconnect('clone-one', 'clone-a')
+    disconnect('clone-pending', 'clone-b')
+    console.log('edge clone capacity ok')
+  } else if (mode === 'upload-cancel-race') {
+    const result = await connect()
+    assert(result.ok, `connect failed: ${JSON.stringify(result)}`)
+    const open = await openSftp()
+    assert(open.ok, 'open failed')
+    const dir = open.path.replace(/\/$/, '')
+    let conflicts = 0
+    for (let index = 0; index < 5; index += 1) {
+      const id = await initUpload(session_id, tab_id, dir, `cancel-${index}.bin`, 4)
+      const put = await putUpload(session_id, tab_id, id, 0, Buffer.from('race'))
+      assert(put.response.ok, `put failed ${put.text}`)
+      const completing = completeUpload(session_id, tab_id, id)
+      const cancelling = request(`/_upload/${id}?session_id=${session_id}&tab_id=${tab_id}`, {
+        method: 'DELETE',
+      })
+      const [complete] = await Promise.all([completing, cancelling])
+      if (complete.response.status === 409) conflicts += 1
+    }
+    console.log(`edge upload cancel race ok (${conflicts} conflicts)`)
+    disconnect()
   } else if (mode === 'connect-race') {
     const firstConnected = waitFor('ssh:connected', p => p.tab_id === 'race-one')
     socket.emit('ssh:connect', {
@@ -362,6 +490,7 @@ const main = async () => {
   } else if (mode === 'auth-error' || mode === 'auth-timeout') {
     const result = await connect(source_tab_id, session_id, extra === 'password' ? 'secret' : '')
     assert(!result.ok, `expected auth failure, got ${JSON.stringify(result)}`)
+    console.log(`edge ${mode} code=${result.payload.code}`)
     console.log(`edge ${mode} ok`)
   } else if (mode === 'probe-fail' || mode === 'probe-big' || mode === 'tmux-off') {
     const result = await connect()

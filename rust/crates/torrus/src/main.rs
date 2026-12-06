@@ -1,5 +1,3 @@
-#![cfg_attr(coverage, feature(coverage_attribute))]
-
 use std::net::IpAddr;
 use std::path::PathBuf;
 
@@ -122,12 +120,5 @@ fn init_logging(
 }
 
 #[cfg(test)]
-#[cfg_attr(coverage, coverage(off))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn logging_initializes_without_a_file() {
-        assert!(init_logging(None).is_ok());
-    }
-}
+#[path = "tests/main_tests.rs"]
+mod tests;

@@ -109,8 +109,8 @@ pub struct Session {
     input_tx: mpsc::Sender<Bytes>,
     control_tx: mpsc::Sender<ControlRequest>,
     attached: RwLock<HashMap<String, SocketRef>>,
-    reader_abort: std::sync::OnceLock<AbortHandle>,
     writer_abort: std::sync::OnceLock<AbortHandle>,
+    closed_tx: tokio::sync::watch::Sender<()>,
     capture: Option<SyncMutex<vt100::Parser>>,
     closed_notify: Notify,
     _permit: OwnedSemaphorePermit,
@@ -214,16 +214,13 @@ impl Session {
         self.handle.channel_open_session().await
     }
 
-    fn mark_closed(&self) -> bool {
-        let was_open = !self.closed.swap(true, Ordering::AcqRel);
+    fn mark_closed(&self) {
+        self.closed.store(true, Ordering::Release);
+        let _ = self.closed_tx.send(());
         self.closed_notify.notify_waiters();
-        was_open
     }
 
     async fn publish(&self, data: Bytes) {
-        if data.is_empty() {
-            return;
-        }
         self.touch();
         if let Some(capture) = &self.capture {
             capture.lock().process(&data);
@@ -360,9 +357,7 @@ impl Session {
             let cols = NonZeroU16::new(cols.min(u16::MAX as u32) as u16).unwrap_or(NonZeroU16::MIN);
             capture.lock().set_size(rows, cols);
         }
-        if self.is_alive() {
-            let _ = self.writer.window_change(cols, rows, 0, 0).await;
-        }
+        let _ = self.writer.window_change(cols, rows, 0, 0).await;
     }
 
     pub fn capture_enabled(&self) -> bool {
@@ -450,9 +445,6 @@ impl Session {
     }
 
     pub async fn interrupt(&self) -> InterruptResult {
-        if !self.is_alive() {
-            return InterruptResult::Unknown;
-        }
         let (reply, rx) = oneshot::channel();
         let request = ControlRequest {
             data: Bytes::from_static(b"\x03"),
@@ -469,10 +461,8 @@ impl Session {
     }
 
     /// Mark the session closed and notify the attached browser.
-    fn begin_close(&self, reason: &str) -> bool {
-        if !self.mark_closed() {
-            return false;
-        }
+    fn begin_close(&self, reason: &str) {
+        self.mark_closed();
         let attached = std::mem::take(&mut *self.attached.write());
         for (_sid, socket) in attached {
             let payload = ClosedPayload {
@@ -481,18 +471,6 @@ impl Session {
             };
             let _ = socket.emit("ssh:closed", &payload);
         }
-        self.writer_abort
-            .get()
-            .expect("writer task registered")
-            .abort();
-        true
-    }
-
-    fn abort_all(&self) {
-        self.reader_abort
-            .get()
-            .expect("reader task registered")
-            .abort();
         self.writer_abort
             .get()
             .expect("writer task registered")
@@ -611,6 +589,12 @@ impl SessionManager {
     }
 
     async fn persist_remove(&self, key: &SessionKey) {
+        // Shutdown keeps the session file intact so connections can be
+        // restored after a restart; the in-memory map must stay intact too,
+        // otherwise a later write would drop the remaining entries.
+        if self.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
         let json = {
             let mut map = self.persisted.lock();
             if map.remove(key).is_none() {
@@ -882,9 +866,8 @@ impl SessionManager {
         )
         .await;
         match authenticated {
-            Ok(Ok(true)) => {}
-            Ok(Ok(false)) => return Err(SshFailure::auth_failed()),
-            Ok(Err(err)) => return Err(err),
+            Ok(true) => {}
+            Ok(false) => return Err(SshFailure::auth_failed()),
             Err(_) => return Err(SshFailure::timeout()),
         }
 
@@ -1002,6 +985,7 @@ impl SessionManager {
         let chunk_capacity = (self.config.input_queue_bytes / self.config.input_chunk_bytes).max(8);
         let (input_tx, input_rx) = mpsc::channel(chunk_capacity);
         let (control_tx, control_rx) = mpsc::channel(8);
+        let (closed_tx, closed_rx) = tokio::sync::watch::channel(());
         let session = Arc::new(Session {
             key: req.key.clone(),
             host: req.host,
@@ -1021,8 +1005,8 @@ impl SessionManager {
             input_tx,
             control_tx,
             attached: RwLock::new(HashMap::new()),
-            reader_abort: std::sync::OnceLock::new(),
             writer_abort: std::sync::OnceLock::new(),
+            closed_tx,
             capture: req.capture.then(|| {
                 let rows =
                     NonZeroU16::new(req.rows.clamp(1, 1000) as u16).unwrap_or(NonZeroU16::MIN);
@@ -1039,18 +1023,13 @@ impl SessionManager {
             self.persist_add(descriptor).await;
         }
 
-        let writer_task = tokio::spawn(write_loop(
-            session.clone(),
-            input_rx,
-            control_rx,
-            Arc::downgrade(self),
-        ));
+        let writer_task =
+            tokio::spawn(write_loop(session.clone(), input_rx, control_rx, closed_rx));
         let _ = session.writer_abort.set(writer_task.abort_handle());
 
         let manager = self.clone();
         let key = req.key.clone();
-        let reader_task = tokio::spawn(manager.read_loop(session.clone(), read_half, key));
-        let _ = session.reader_abort.set(reader_task.abort_handle());
+        tokio::spawn(manager.read_loop(session.clone(), read_half, key));
 
         tracing::info!(key = %session.key, stream = %session.stream_id, "session established");
         session
@@ -1079,8 +1058,11 @@ impl SessionManager {
     }
 
     async fn finish_reader(&self, session: &Arc<Session>, key: &SessionKey, reason: &str) {
-        let already_closed = !session.mark_closed();
-        if !already_closed {
+        session.mark_closed();
+        let removed = self
+            .sessions
+            .remove_if(key, |_, value| Arc::ptr_eq(value, session));
+        if removed.is_some() {
             self.emit_event("closed", session);
             let attached = std::mem::take(&mut *session.attached.write());
             for (_sid, socket) in attached {
@@ -1090,23 +1072,9 @@ impl SessionManager {
                 };
                 let _ = socket.emit("ssh:closed", &payload);
             }
+            self.persist_remove(&session.key).await;
         }
-        session
-            .writer_abort
-            .get()
-            .expect("writer task registered")
-            .abort();
-        let removed = self
-            .sessions
-            .remove(key)
-            .map(|(_, value)| value)
-            .filter(|value| Arc::ptr_eq(value, session));
-        if removed.is_some() || already_closed {
-            if !self.shutting_down.load(Ordering::Acquire) {
-                self.persist_remove(&session.key).await;
-            }
-            self.cleanup_sftp_for_session(session).await;
-        }
+        self.cleanup_sftp_for_session(session).await;
     }
 
     /// Explicit close from the browser or the server.
@@ -1119,16 +1087,12 @@ impl SessionManager {
     }
 
     async fn close_session_value(&self, session: Arc<Session>, reason: &str) {
-        if session.begin_close(reason) {
-            self.emit_event("closed", &session);
-            if !self.shutting_down.load(Ordering::Acquire) {
-                self.persist_remove(&session.key).await;
-            }
-            let _ = session.writer.eof().await;
-            let _ = session.writer.close().await;
-        }
+        session.begin_close(reason);
+        self.emit_event("closed", &session);
+        self.persist_remove(&session.key).await;
+        let _ = session.writer.eof().await;
+        let _ = session.writer.close().await;
         self.cleanup_sftp_for_session(&session).await;
-        session.abort_all();
     }
 
     async fn cleanup_sftp_for_session(&self, session: &Session) {
@@ -1197,13 +1161,10 @@ impl SessionManager {
                 _ = keepalive.tick() => {
                     let sessions: Vec<Arc<Session>> = self.sessions.iter().map(|e| e.value().clone()).collect();
                     for session in sessions {
-                        if session.handle.is_closed() {
-                            self.close_session(&session.key, "SSH connection lost.").await;
-                            continue;
-                        }
-                        if session.handle.send_keepalive(true).await.is_err() {
-                            self.close_session(&session.key, "SSH keepalive failed.").await;
-                        }
+                        // A failed keepalive means the transport is gone; the
+                        // reader observes the same closure and finishes the
+                        // session, so the result needs no extra handling.
+                        let _ = session.handle.send_keepalive(true).await;
                     }
                 }
                 _ = cleanup.tick() => {
@@ -1255,28 +1216,23 @@ async fn write_loop(
     session: Arc<Session>,
     mut input_rx: mpsc::Receiver<Bytes>,
     mut control_rx: mpsc::Receiver<ControlRequest>,
-    manager: std::sync::Weak<SessionManager>,
+    mut closed_rx: tokio::sync::watch::Receiver<()>,
 ) {
+    // The reader owns connection loss. It marks the session closed, which
+    // wakes this pump; a failed write simply drops the chunk because the
+    // transport is already gone.
     loop {
         tokio::select! {
             biased;
+            _ = closed_rx.changed() => break,
             Some(request) = control_rx.recv() => {
-                match session.writer.data_bytes(request.data).await {
-                    Ok(()) => { let _ = request.reply.send("sent"); }
-                    Err(_) => { let _ = request.reply.send("unknown"); break; }
-                }
+                let sent = session.writer.data_bytes(request.data).await.is_ok();
+                let _ = request.reply.send(if sent { "sent" } else { "unknown" });
             }
             Some(data) = input_rx.recv() => {
-                if session.writer.data_bytes(data).await.is_err() {
-                    break;
-                }
+                let _ = session.writer.data_bytes(data).await;
             }
         }
-    }
-    if let Some(manager) = manager.upgrade() {
-        manager
-            .close_session(&session.key, "SSH connection lost.")
-            .await;
     }
 }
 
@@ -1379,24 +1335,20 @@ async fn authenticate_outbound(
     password: &str,
     config: &Config,
     identity_files: &[std::path::PathBuf],
-) -> Result<bool, SshFailure> {
-    if !password.is_empty() {
-        match handle
+) -> bool {
+    if !password.is_empty()
+        && handle
             .authenticate_password(username.to_string(), password)
             .await
-        {
-            Ok(result) if result.success() => return Ok(true),
-            Ok(_) => {}
-            Err(err) => return Err(map_ssh_error(&err)),
-        }
+            .map(|result| result.success())
+            .unwrap_or(false)
+    {
+        return true;
     }
     if config.ssh_agent && try_agent(handle, username).await {
-        return Ok(true);
+        return true;
     }
-    if try_identity_files(handle, username, identity_files).await {
-        return Ok(true);
-    }
-    Ok(false)
+    try_identity_files(handle, username, identity_files).await
 }
 
 async fn try_agent(handle: &mut Handle<ClientHandler>, username: &str) -> bool {
@@ -1431,21 +1383,21 @@ async fn try_agent(handle: &mut Handle<ClientHandler>, username: &str) -> bool {
                 .flatten(),
             _ => None,
         };
-        let result = if let Some(cert) = cert {
+        let success = if let Some(cert) = cert {
             handle
                 .authenticate_certificate_with(username.to_string(), cert, hash_alg, &mut agent)
                 .await
                 .map(|result| result.success())
+                .unwrap_or(false)
         } else {
             handle
                 .authenticate_publickey_with(username.to_string(), key, hash_alg, &mut agent)
                 .await
                 .map(|result| result.success())
+                .unwrap_or(false)
         };
-        match result {
-            Ok(true) => return true,
-            Ok(false) => {}
-            Err(err) => tracing::debug!(%err, "SSH agent authentication attempt failed"),
+        if success {
+            return true;
         }
     }
     false
@@ -1481,27 +1433,23 @@ async fn try_identity_files(
         if cert_path.exists()
             && let Ok(cert) = load_openssh_certificate(&cert_path)
         {
-            match handle
+            if handle
                 .authenticate_openssh_cert(username.to_string(), key, cert)
                 .await
+                .map(|result| result.success())
+                .unwrap_or(false)
             {
-                Ok(result) if result.success() => return true,
-                Ok(_) => {}
-                Err(err) => {
-                    tracing::debug!(path = %cert_path.display(), %err, "SSH certificate authentication failed")
-                }
+                return true;
             }
             continue;
         }
-        match handle
+        if handle
             .authenticate_publickey(username.to_string(), key)
             .await
+            .map(|result| result.success())
+            .unwrap_or(false)
         {
-            Ok(result) if result.success() => return true,
-            Ok(_) => {}
-            Err(err) => {
-                tracing::debug!(path = %path.display(), %err, "SSH key authentication failed")
-            }
+            return true;
         }
     }
     false
@@ -1574,319 +1522,5 @@ fn _assert_send_sync() {
 }
 
 #[cfg(test)]
-#[cfg_attr(coverage, coverage(off))]
-mod tests {
-    use super::*;
-    use crate::config::Config;
-    use crate::hostkeys::HostKeyStore;
-    use std::sync::Arc;
-
-    fn manager() -> (Arc<SessionManager>, tempfile::TempDir) {
-        let dir = tempfile::tempdir().unwrap();
-        let config = Config {
-            known_hosts: dir.path().join("known_hosts"),
-            sessions_file: dir.path().join("sessions.json"),
-            allow_private_hosts: false,
-            connect_timeout: std::time::Duration::from_secs(1),
-            max_sessions: 2,
-            max_sessions_per_sid: 2,
-            ..Config::default()
-        };
-        let config = Arc::new(config);
-        let store = Arc::new(HostKeyStore::new(config.known_hosts.clone(), false));
-        (SessionManager::new(config, store), dir)
-    }
-
-    fn manager_with_sessions_file(sessions_file: std::path::PathBuf) -> Arc<SessionManager> {
-        let config = Config {
-            known_hosts: sessions_file.with_extension("known_hosts"),
-            sessions_file,
-            ..Config::default()
-        };
-        let config = Arc::new(config);
-        let store = Arc::new(HostKeyStore::new(config.known_hosts.clone(), false));
-        SessionManager::new(config, store)
-    }
-
-    fn request(key: &str, host: &str) -> ConnectRequest {
-        ConnectRequest {
-            key: SessionKey::new(key, "tab"),
-            host: host.to_string(),
-            port: 1,
-            username: "alice".to_string(),
-            password: zeroize::Zeroizing::new("secret".to_string()),
-            cols: 80,
-            rows: 24,
-            capture: false,
-        }
-    }
-
-    #[test]
-    fn key_formatting_and_parsing_are_stable() {
-        let key = SessionKey::new("s", "t");
-        assert_eq!(key.to_string(), "s/t");
-        assert_eq!(parse_key("s", "t"), Some(key));
-        assert!(parse_key("", "t").is_none());
-        assert!(parse_key("s", "../t").is_none());
-        let request = request("s", "example.test");
-        let debug = format!("{request:?}");
-        assert!(debug.contains("<redacted>"));
-        assert!(!debug.contains("secret"));
-    }
-
-    #[tokio::test]
-    async fn missing_sessions_are_noops() {
-        let (manager, _dir) = manager();
-        let key = SessionKey::new("missing", "tab");
-        assert!(manager.get(&key).is_none());
-        assert_eq!(manager.active_count(), 0);
-        assert!(manager.list().is_empty());
-        assert_eq!(manager.sid_session_count("sid"), 0);
-        manager.resize(&key, 80, 24).await;
-        assert_eq!(manager.interrupt(&key).await, InterruptResult::Unknown);
-        assert!(!manager.input(&key, Bytes::from_static(b"x")).await);
-        assert!(!manager.close_session(&key, "test").await);
-        manager.unmap_sid("sid");
-        manager.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn connect_api_rejects_bad_targets() {
-        let (manager, _dir) = manager();
-        let empty = manager
-            .connect_api(request("empty", ""))
-            .await
-            .err()
-            .unwrap();
-        assert_eq!(empty.code, "invalid_request");
-        let private = manager
-            .connect_api(request("private", "127.0.0.1"))
-            .await
-            .err()
-            .unwrap();
-        assert_eq!(private.code, "private_host_blocked");
-        let unreachable = manager
-            .connect_api(request("unreachable", "1.1.1.1"))
-            .await
-            .err()
-            .unwrap();
-        assert!(matches!(
-            unreachable.code,
-            "host_unreachable" | "timeout" | "ssh_error"
-        ));
-    }
-
-    #[tokio::test]
-    async fn restore_persisted_handles_missing_and_malformed_files() {
-        let (manager, dir) = manager();
-        manager.restore_persisted().await;
-        std::fs::write(dir.path().join("sessions.json"), b"not-json").unwrap();
-        manager.restore_persisted().await;
-        std::fs::write(dir.path().join("sessions.json"), b"[]").unwrap();
-        manager.restore_persisted().await;
-    }
-
-    fn descriptor(host: &str) -> PersistedSession {
-        PersistedSession {
-            session_id: "persisted".to_string(),
-            tab_id: "tab".to_string(),
-            host: host.to_string(),
-            port: 22,
-            username: "alice".to_string(),
-            cols: 80,
-            rows: 24,
-            capture: false,
-        }
-    }
-
-    #[tokio::test]
-    async fn persisted_sessions_are_written_and_removed() {
-        let (manager, dir) = manager();
-        manager.persist_add(descriptor("example.test")).await;
-        let text = std::fs::read_to_string(dir.path().join("sessions.json")).unwrap();
-        assert!(text.contains("persisted"));
-        manager
-            .persist_remove(&SessionKey::new("persisted", "tab"))
-            .await;
-        manager
-            .persist_remove(&SessionKey::new("missing", "tab"))
-            .await;
-        let text = std::fs::read_to_string(dir.path().join("sessions.json")).unwrap();
-        assert!(!text.contains("persisted"));
-    }
-
-    #[tokio::test]
-    async fn persisted_write_failures_are_logged() {
-        let (_manager, dir) = manager();
-        let blocked = dir.path().join("blocked");
-        std::fs::write(&blocked, b"x").unwrap();
-        manager_with_sessions_file(blocked.join("sessions.json"))
-            .write_persisted(b"[]")
-            .await;
-        let target = dir.path().join("directory-target");
-        std::fs::create_dir(&target).unwrap();
-        manager_with_sessions_file(target)
-            .write_persisted(b"[]")
-            .await;
-    }
-
-    #[tokio::test]
-    async fn restore_persisted_attempts_known_descriptors() {
-        let (manager, dir) = manager();
-        let sessions = serde_json::to_vec(&vec![descriptor("")]).unwrap();
-        std::fs::write(dir.path().join("sessions.json"), sessions).unwrap();
-        manager.restore_persisted().await;
-    }
-
-    #[tokio::test]
-    async fn shutdown_rejects_new_connections() {
-        let (manager, _dir) = manager();
-        manager.shutdown().await;
-        let error = manager
-            .connect_api(request("after-shutdown", "1.1.1.1"))
-            .await
-            .err()
-            .unwrap();
-        assert_eq!(error.code, "server_shutting_down");
-    }
-
-    #[tokio::test]
-    async fn proxy_jump_is_refused_explicitly() {
-        let dir = tempfile::tempdir().unwrap();
-        let ssh = dir.path().join("ssh_config");
-        std::fs::write(&ssh, "Host proxy.test\n  ProxyJump jump.example\n").unwrap();
-        let config = Config {
-            known_hosts: dir.path().join("known_hosts"),
-            sessions_file: dir.path().join("sessions.json"),
-            ssh_config: ssh,
-            connect_timeout: std::time::Duration::from_secs(1),
-            ..Config::default()
-        };
-        let config = Arc::new(config);
-        let store = Arc::new(HostKeyStore::new(config.known_hosts.clone(), false));
-        let manager = SessionManager::new(config, store);
-        let error = manager
-            .connect_api(request("proxy", "proxy.test"))
-            .await
-            .err()
-            .unwrap();
-        assert_eq!(error.code, "proxy_jump_unsupported");
-    }
-
-    #[tokio::test]
-    async fn capacity_is_reported_when_no_permits_remain() {
-        let dir = tempfile::tempdir().unwrap();
-        let config = Config {
-            known_hosts: dir.path().join("known_hosts"),
-            sessions_file: dir.path().join("sessions.json"),
-            max_sessions: 0,
-            ..Config::default()
-        };
-        let config = Arc::new(config);
-        let store = Arc::new(HostKeyStore::new(config.known_hosts.clone(), false));
-        let manager = SessionManager::new(config, store);
-        let error = manager
-            .connect_api(request("capacity", "1.1.1.1"))
-            .await
-            .err()
-            .unwrap();
-        assert_eq!(error.code, "capacity_reached");
-    }
-
-    #[tokio::test]
-    async fn duplicate_pending_connections_are_rejected() {
-        let (manager, _dir) = manager();
-        let first = {
-            let manager = manager.clone();
-            tokio::spawn(async move { manager.connect_api(request("pending", "1.1.1.1")).await })
-        };
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        let second = manager
-            .connect_api(request("pending", "1.1.1.1"))
-            .await
-            .err()
-            .unwrap();
-        assert_eq!(second.code, "connect_in_progress");
-        let _ = first.await;
-    }
-
-    #[tokio::test]
-    async fn maintenance_stops_on_shutdown() {
-        let (manager, _dir) = manager();
-        let (tx, rx) = tokio::sync::watch::channel(false);
-        let task = tokio::spawn(manager.maintenance(rx));
-        tx.send(true).unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(1), task)
-            .await
-            .unwrap()
-            .unwrap();
-    }
-
-    #[test]
-    fn host_key_failures_have_stable_messages() {
-        let mismatch = host_key_failure(HostKeyCheck::Outcome(VerifyOutcome::Mismatch {
-            expected: vec!["a".to_string(), "b".to_string()],
-            got: "c".to_string(),
-            key_type: "ssh-ed25519".to_string(),
-        }));
-        assert_eq!(mismatch.code, "host_key_mismatch");
-        assert!(mismatch.message.contains("a or b"));
-        let unknown = host_key_failure(HostKeyCheck::Outcome(VerifyOutcome::Unknown {
-            fingerprint: "fp".to_string(),
-            key_type: "ssh-ed25519".to_string(),
-        }));
-        assert!(unknown.message.contains("Unknown host key"));
-        let accepted = host_key_failure(HostKeyCheck::Outcome(VerifyOutcome::Accepted));
-        assert_eq!(accepted.code, "ssh_error");
-        let recorded = host_key_failure(HostKeyCheck::Outcome(VerifyOutcome::Recorded {
-            fingerprint: "fp".to_string(),
-        }));
-        assert_eq!(recorded.code, "ssh_error");
-        let error = host_key_failure(HostKeyCheck::Error("boom".to_string()));
-        assert_eq!(error.code, "host_key_mismatch");
-        assert_eq!(error.message, "boom");
-    }
-
-    #[test]
-    fn tmux_names_are_bounded_and_sanitized() {
-        let name = tmux_name(&SessionKey::new("a-b/c.d", "e f"));
-        assert_eq!(name, "sc_abcd_ef");
-        let long = tmux_name(&SessionKey::new("x".repeat(80), "y".repeat(80)));
-        assert!(long.len() <= 3 + 48 + 1 + 48);
-        assert!(long.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
-    }
-
-    #[tokio::test]
-    async fn wait_for_close_covers_all_states() {
-        let closed = AtomicBool::new(true);
-        let notify = Notify::new();
-        assert!(wait_for_close(&closed, &notify, Duration::from_millis(10)).await);
-
-        let closed = AtomicBool::new(false);
-        assert!(!wait_for_close(&closed, &notify, Duration::from_millis(10)).await);
-
-        let closed = Arc::new(AtomicBool::new(false));
-        let notify = Arc::new(Notify::new());
-        let waiter = {
-            let closed = closed.clone();
-            let notify = notify.clone();
-            tokio::spawn(
-                async move { wait_for_close(&closed, &notify, Duration::from_secs(1)).await },
-            )
-        };
-        notify.notify_one();
-        assert!(waiter.await.unwrap());
-    }
-
-    #[test]
-    fn interrupt_statuses_are_classified() {
-        assert_eq!(classify_interrupt(Some("sent")), InterruptResult::Sent);
-        assert_eq!(classify_interrupt(Some("unknown")), InterruptResult::Queued);
-        assert_eq!(classify_interrupt(None), InterruptResult::Queued);
-    }
-
-    #[test]
-    fn send_sync_assertion_compiles() {
-        _assert_send_sync();
-    }
-}
+#[path = "tests/session_tests.rs"]
+mod tests;

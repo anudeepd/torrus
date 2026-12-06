@@ -95,6 +95,23 @@ impl russh::server::Handler for Conn {
         Ok(Auth::Accept)
     }
 
+    async fn auth_openssh_certificate(
+        &mut self,
+        _user: &str,
+        _certificate: &russh::keys::Certificate,
+    ) -> Result<Auth, Self::Error> {
+        if let Some(ms) = env_u64("TORRUS_MOCK_AUTH_DELAY_MS") {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+        }
+        if fail("TORRUS_MOCK_AUTH_FAIL") {
+            return Ok(Auth::Reject {
+                proceed_with_methods: None,
+                partial_success: false,
+            });
+        }
+        Ok(Auth::Accept)
+    }
+
     async fn channel_open_session(
         &mut self,
         channel: Channel<Msg>,
@@ -217,6 +234,10 @@ impl russh::server::Handler for Conn {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         if self.probes.contains(&channel) || !self.shells.contains(&channel) {
+            return Ok(());
+        }
+        if fail("TORRUS_MOCK_DISCONNECT_ON_DATA") {
+            let _ = session.disconnect(russh::Disconnect::ByApplication, "", "");
             return Ok(());
         }
         if let Some(ms) = env_u64("TORRUS_MOCK_SLOW_DATA_MS") {
@@ -613,12 +634,6 @@ impl russh_sftp::server::Handler for SftpSession {
                 _ => StatusCode::Failure,
             })?;
         let mut entries = Vec::new();
-        if fail("TORRUS_MOCK_DOT_ENTRIES")
-            && let Ok(meta) = std::fs::symlink_metadata(&path)
-        {
-            entries.push((".".to_string(), meta.clone()));
-            entries.push(("..".to_string(), meta));
-        }
         while let Some(entry) = reader.next_entry().await.map_err(|_| StatusCode::Failure)? {
             if let Ok(meta) = std::fs::symlink_metadata(entry.path()) {
                 entries.push((entry.file_name().to_string_lossy().into_owned(), meta));

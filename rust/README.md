@@ -151,6 +151,30 @@ SFTP listing/download/mutations, resumable uploads with a duplicate window,
 bulk ZIP, and security headers. It requires `node`, `curl` and `nc`. The
 frontend's `node_modules` must be installed (it reuses its `socket.io-client`).
 
+### Coverage
+
+Install the reporter once, then run the instrumented suite:
+
+```bash
+cargo install cargo-llvm-cov
+rustup component add llvm-tools-preview
+
+cd rust
+cargo llvm-cov clean --workspace
+eval "$(cargo llvm-cov show-env --sh)"
+export RUSTC_BOOTSTRAP=1
+export RUSTFLAGS="-Z coverage-options=branch"
+cargo test --all-targets
+cargo build
+cargo build -p torrus --example mock_ssh
+bash scripts/e2e.sh
+scripts/coverage.sh
+```
+
+`scripts/coverage.sh` reports per-line production coverage from LCOV. Use that
+number: `llvm-cov report` also counts duplicate function instantiations from
+each binary, so its summary is lower even when every source line is exercised.
+
 For a real browser run, install Playwright once and use the confirmation script:
 
 ```bash

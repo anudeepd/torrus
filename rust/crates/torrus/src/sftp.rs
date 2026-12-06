@@ -196,11 +196,7 @@ impl SftpManager {
             op_lock: Mutex::new(()),
         });
         if let Some(old) = self.tabs.insert(sftp_tab_id.to_string(), tab.clone()) {
-            // An upload may still hold this channel; only close it when the
-            // tab was the sole owner. Otherwise the last reference closes it.
-            if Arc::strong_count(&old.client) == 1 {
-                let _ = old.client.close().await;
-            }
+            let _ = old.client.close().await;
         }
         Ok(tab)
     }
@@ -223,9 +219,7 @@ impl SftpManager {
     }
 
     pub async fn close_tab(&self, tab_id: &str) {
-        if let Some((_, tab)) = self.tabs.remove(tab_id)
-            && Arc::strong_count(&tab.client) == 1
-        {
+        if let Some((_, tab)) = self.tabs.remove(tab_id) {
             let _ = tab.client.close().await;
         }
     }
@@ -252,13 +246,6 @@ impl SftpManager {
             .filter(|entry| entry.value().session_id == session_id)
             .map(|entry| entry.key().clone())
             .collect();
-        for id in ids {
-            self.close_tab(&id).await;
-        }
-    }
-
-    pub async fn shutdown(&self) {
-        let ids: Vec<String> = self.tabs.iter().map(|entry| entry.key().clone()).collect();
         for id in ids {
             self.close_tab(&id).await;
         }
@@ -724,9 +711,6 @@ async fn build_listing(tab: &SftpTab, resolved: &str) -> anyhow::Result<Vec<Entr
             }
             continue;
         }
-        if name == "." || name == ".." {
-            continue;
-        }
         let mut metadata = entry.metadata();
         let is_symlink = metadata.is_symlink();
         let mut is_dir = metadata.is_dir();
@@ -918,166 +902,5 @@ pub fn attachment_disposition(name: &str) -> String {
 pub type SftpClient = SftpSession;
 
 #[cfg(test)]
-#[cfg_attr(coverage, coverage(off))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn account_parsers_ignore_malformed_lines() {
-        let users = parse_passwd("root:x:0:0::/root:/bin/sh\nbad\nnobody:x:65534:\n");
-        assert_eq!(users.get(&0).map(String::as_str), Some("root"));
-        assert_eq!(users.get(&65534).map(String::as_str), Some("nobody"));
-        let groups = parse_group("wheel:x:0:root\nbad\ndocker:x:999:\n");
-        assert_eq!(groups.get(&999).map(String::as_str), Some("docker"));
-    }
-
-    #[test]
-    fn account_parsers_skip_empty_comments_and_invalid_ids() {
-        assert!(parse_passwd("\n# comment\nroot:x:bad\n").is_empty());
-        assert!(parse_group("\n# comment\nroot:x:bad\n").is_empty());
-    }
-
-    #[test]
-    fn staging_names_are_hidden_and_stable() {
-        let name = staging_name("report.txt", "abc123");
-        assert_eq!(name, ".report.txt.upload-part-abc123");
-        assert!(is_staging_name(&name));
-        assert!(!is_staging_name("report.txt"));
-    }
-
-    #[test]
-    fn folder_upload_ancestors_stop_at_home() {
-        let base = "/home/alice";
-        assert_eq!(
-            path_ancestors_within("/home/alice/upload/a/b", base),
-            vec![
-                "/home/alice/upload",
-                "/home/alice/upload/a",
-                "/home/alice/upload/a/b"
-            ]
-        );
-        assert_eq!(
-            path_ancestors_within("/opt/other", base),
-            vec!["/opt", "/opt/other"]
-        );
-    }
-
-    #[test]
-    fn content_disposition_encodes_utf8() {
-        assert_eq!(
-            attachment_disposition("résumé.txt"),
-            "attachment; filename*=UTF-8''r%C3%A9sum%C3%A9%2Etxt"
-        );
-    }
-
-    #[test]
-    fn directory_helpers_cover_edge_cases() {
-        assert_eq!(path_ancestors("/a/b/c"), vec!["/a", "/a/b", "/a/b/c"]);
-        assert_eq!(path_ancestors_within("/a/b", "/a"), vec!["/a/b"]);
-        assert_eq!(path_ancestors_within("/a", "/a"), Vec::<String>::new());
-    }
-
-    fn manager() -> (Arc<SftpManager>, tempfile::TempDir) {
-        let dir = tempfile::tempdir().unwrap();
-        let config = Arc::new(Config {
-            known_hosts: dir.path().join("known_hosts"),
-            ..Config::default()
-        });
-        (SftpManager::new(config), dir)
-    }
-
-    #[tokio::test]
-    async fn missing_tabs_return_stable_errors() {
-        let (manager, _dir) = manager();
-        assert!(manager.get("missing").is_none());
-        assert!(manager.get_checked("missing", "session").is_none());
-        manager.close_tab("missing").await;
-        manager.close_for_source("session", "missing").await;
-        manager.close_for_session("session").await;
-        manager.shutdown().await;
-        assert_eq!(
-            manager.list("missing", ".").await.err().unwrap().code,
-            "PERMISSION_DENIED"
-        );
-        assert_eq!(
-            manager
-                .inline_download("missing", "x")
-                .await
-                .err()
-                .unwrap()
-                .code,
-            "PERMISSION_DENIED"
-        );
-        assert_eq!(
-            manager
-                .stream_download("missing", "x")
-                .await
-                .err()
-                .unwrap()
-                .code,
-            "PERMISSION_DENIED"
-        );
-        assert_eq!(
-            manager
-                .prepare_bulk("missing", &["x".to_string()])
-                .await
-                .err()
-                .unwrap()
-                .code,
-            "PERMISSION_DENIED"
-        );
-        assert_eq!(
-            manager.delete("missing", "x").await.err().unwrap().code,
-            "PERMISSION_DENIED"
-        );
-        assert_eq!(
-            manager
-                .rename("missing", "x", "y")
-                .await
-                .err()
-                .unwrap()
-                .code,
-            "PERMISSION_DENIED"
-        );
-        assert_eq!(
-            manager.mkdir("missing", "x").await.err().unwrap().code,
-            "PERMISSION_DENIED"
-        );
-        assert_eq!(
-            manager
-                .mkdirs("missing", &["x".to_string()])
-                .await
-                .err()
-                .unwrap()
-                .code,
-            "PERMISSION_DENIED"
-        );
-        assert_eq!(
-            manager
-                .chmod("missing", "x", 0o644)
-                .await
-                .err()
-                .unwrap()
-                .code,
-            "PERMISSION_DENIED"
-        );
-        assert_eq!(
-            manager
-                .chown("missing", "x", 1, 1)
-                .await
-                .err()
-                .unwrap()
-                .code,
-            "PERMISSION_DENIED"
-        );
-        assert_eq!(
-            manager
-                .open_upload_handle("missing", "s", "/", "x", "u")
-                .await
-                .err()
-                .unwrap()
-                .code,
-            "CONNECTION_CLOSED"
-        );
-    }
-}
+#[path = "tests/sftp_tests.rs"]
+mod tests;
