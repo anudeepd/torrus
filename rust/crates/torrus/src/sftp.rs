@@ -1047,4 +1047,156 @@ mod tests {
             "attachment; filename*=UTF-8''r%C3%A9sum%C3%A9%2Etxt"
         );
     }
+
+    #[test]
+    fn directory_helpers_cover_edge_cases() {
+        assert_eq!(ensure_remote_directory("/a/b.txt"), "/a");
+        assert_eq!(ensure_remote_directory("b.txt"), ".");
+        assert_eq!(path_ancestors("/a/b/c"), vec!["/a", "/a/b", "/a/b/c"]);
+        assert_eq!(path_ancestors_within("/a/b", "/a"), vec!["/a/b"]);
+        assert_eq!(path_ancestors_within("/a", "/a"), Vec::<String>::new());
+    }
+
+    fn manager() -> (Arc<SftpManager>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Arc::new(Config {
+            known_hosts: dir.path().join("known_hosts"),
+            ..Config::default()
+        });
+        (SftpManager::new(config), dir)
+    }
+
+    #[tokio::test]
+    async fn missing_tabs_return_stable_errors() {
+        let (manager, _dir) = manager();
+        assert!(manager.get("missing").is_none());
+        assert!(manager.get_checked("missing", "session").is_none());
+        assert!(manager.source_tab_id("missing", "session").is_none());
+        manager.close_tab("missing").await;
+        manager.close_for_source("session", "missing").await;
+        manager.close_for_session("session").await;
+        manager.shutdown().await;
+        assert_eq!(
+            manager.list("missing", ".").await.err().unwrap().code,
+            "PERMISSION_DENIED"
+        );
+        assert_eq!(
+            manager
+                .inline_download("missing", "x")
+                .await
+                .err()
+                .unwrap()
+                .code,
+            "PERMISSION_DENIED"
+        );
+        assert_eq!(
+            manager
+                .prepare_download("missing", "x")
+                .await
+                .err()
+                .unwrap()
+                .code,
+            "PERMISSION_DENIED"
+        );
+        assert_eq!(
+            manager
+                .stream_download("missing", "x")
+                .await
+                .err()
+                .unwrap()
+                .code,
+            "PERMISSION_DENIED"
+        );
+        assert_eq!(
+            manager
+                .prepare_bulk("missing", &["x".to_string()])
+                .await
+                .err()
+                .unwrap()
+                .code,
+            "PERMISSION_DENIED"
+        );
+        assert_eq!(
+            manager
+                .stream_zip("missing", Vec::new())
+                .await
+                .err()
+                .unwrap()
+                .code,
+            "PERMISSION_DENIED"
+        );
+        assert_eq!(
+            manager.delete("missing", "x").await.err().unwrap().code,
+            "PERMISSION_DENIED"
+        );
+        assert_eq!(
+            manager
+                .rename("missing", "x", "y")
+                .await
+                .err()
+                .unwrap()
+                .code,
+            "PERMISSION_DENIED"
+        );
+        assert_eq!(
+            manager.mkdir("missing", "x").await.err().unwrap().code,
+            "PERMISSION_DENIED"
+        );
+        assert_eq!(
+            manager
+                .mkdirs("missing", &["x".to_string()])
+                .await
+                .err()
+                .unwrap()
+                .code,
+            "PERMISSION_DENIED"
+        );
+        assert_eq!(
+            manager
+                .chmod("missing", "x", 0o644)
+                .await
+                .err()
+                .unwrap()
+                .code,
+            "PERMISSION_DENIED"
+        );
+        assert_eq!(
+            manager
+                .chown("missing", "x", 1, 1)
+                .await
+                .err()
+                .unwrap()
+                .code,
+            "PERMISSION_DENIED"
+        );
+        assert_eq!(
+            manager.accounts("missing").await.err().unwrap().code,
+            "PERMISSION_DENIED"
+        );
+        assert_eq!(
+            manager
+                .resolve_upload_path("missing", "x", "s")
+                .err()
+                .unwrap()
+                .code,
+            "PERMISSION_DENIED"
+        );
+        assert_eq!(
+            manager
+                .upload_paths("missing", "s", "x", "u")
+                .err()
+                .unwrap()
+                .code,
+            "CONNECTION_CLOSED"
+        );
+        assert_eq!(
+            manager
+                .open_upload_handle("missing", "s", "/", "x", "u")
+                .await
+                .err()
+                .unwrap()
+                .code,
+            "CONNECTION_CLOSED"
+        );
+    }
 }

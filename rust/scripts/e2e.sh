@@ -107,9 +107,11 @@ stop_mock() {
 prepare_root() {
   local root="$WORK/root"
   rm -rf "$root"
-  mkdir -p "$root/sub"
+  mkdir -p "$root/sub" "$root/etc"
   printf 'hello sftp\n' >"$root/hello.txt"
   printf 'nested\n' >"$root/sub/nested.txt"
+  printf 'tester:x:501:20::/home/tester:/bin/sh\n' >"$root/etc/passwd"
+  printf 'staff:x:20:\n' >"$root/etc/group"
   printf '%s' "$root"
 }
 
@@ -117,6 +119,7 @@ start_torrus
 
 echo "== socket protocol =="
 node "$RUST_DIR/scripts/socket-smoke.mjs" "http://127.0.0.1:$WEB_PORT"
+node "$RUST_DIR/scripts/coverage-smoke.mjs" "http://127.0.0.1:$WEB_PORT"
 
 echo "== terminal session =="
 start_mock "$SSH_PORT_A"

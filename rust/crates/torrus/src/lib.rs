@@ -181,3 +181,55 @@ fn open_browser(url: &str) {
         Err(err) => tracing::debug!(%url, %err, "could not open the browser"),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[tokio::test]
+    async fn partial_tls_configuration_is_rejected() {
+        let config = Config {
+            tls_key: Some(std::path::PathBuf::from("key.pem")),
+            ..Config::default()
+        };
+        assert!(run(config).await.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn open_browser_handles_success_and_spawn_failure() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["open", "xdg-open"] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let empty = tempfile::tempdir().unwrap();
+        {
+            let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+            let old = std::env::var_os("PATH");
+            unsafe { std::env::set_var("PATH", dir.path()) };
+            open_browser("http://127.0.0.1:1");
+            match &old {
+                Some(value) => unsafe { std::env::set_var("PATH", value) },
+                None => unsafe { std::env::remove_var("PATH") },
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        {
+            let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+            let old = std::env::var_os("PATH");
+            unsafe { std::env::set_var("PATH", empty.path()) };
+            open_browser("http://127.0.0.1:1");
+            match &old {
+                Some(value) => unsafe { std::env::set_var("PATH", value) },
+                None => unsafe { std::env::remove_var("PATH") },
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}

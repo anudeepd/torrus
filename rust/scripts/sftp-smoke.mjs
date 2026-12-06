@@ -57,6 +57,25 @@ const main = async () => {
   })
   await waitFor('ssh:connected', p => p.tab_id === source_tab_id)
 
+  const restored = waitFor('session:restored', p => p.tab_id === source_tab_id)
+  socket.emit('session:register', {
+    session_id,
+    tab_id: source_tab_id,
+    resume: { stream: 'resume-stream', offset: 0 },
+  })
+  await restored
+  console.log('session resume registration ok')
+
+  const cloneTab = 'sftpclone'
+  const cloned = waitFor('ssh:connected', p => p.tab_id === cloneTab)
+  socket.emit('ssh:clone', { session_id, source_tab_id, new_tab_id: cloneTab, cols: 100, rows: 30 })
+  await cloned
+  socket.emit('ssh:input', { session_id, tab_id: cloneTab, data: [104, 105] })
+  socket.emit('terminal:resize', { session_id, tab_id: cloneTab, cols: 120, rows: 40 })
+  socket.emit('ssh:interrupt', { session_id, tab_id: cloneTab })
+  socket.emit('ssh:disconnect', { session_id, tab_id: cloneTab })
+  console.log('ssh clone ok')
+
   const open = waitFor('sftp:open:result', p => p.tab_id === tab_id)
   socket.emit('sftp:open', { session_id, tab_id, source_tab_id, path: '.' })
   const listing = await open
@@ -64,6 +83,25 @@ const main = async () => {
   assert(listing.entries.some(entry => entry.name === 'hello.txt' && entry.type === 'file'), 'hello.txt missing')
   assert(listing.entries.some(entry => entry.name === 'sub' && entry.type === 'directory'), 'sub missing')
   console.log('sftp open/listing ok:', listing.entries.length, 'entries')
+
+  const fallbackTab = 'sftpfallback'
+  const fallbackOpen = waitFor('sftp:open:result', p => p.tab_id === fallbackTab)
+  socket.emit('sftp:open', {
+    session_id,
+    tab_id: fallbackTab,
+    source_tab_id,
+    path: '/missing-open-' + Date.now(),
+  })
+  const fallbackListing = await fallbackOpen
+  assert(fallbackListing.ok === true, `fallback open failed: ${JSON.stringify(fallbackListing)}`)
+  socket.emit('sftp:close', { session_id, tab_id: fallbackTab })
+  console.log('sftp open fallback ok')
+
+  const accounts = waitFor('sftp:accounts:result', p => p.tab_id === tab_id)
+  socket.emit('sftp:accounts', { session_id, tab_id })
+  const accountsResult = await accounts
+  assert(accountsResult.ok === true, `accounts failed: ${JSON.stringify(accountsResult)}`)
+  console.log('sftp accounts ok')
 
   const dir = listing.path.replace(/\/$/, '')
   const suffix = Date.now()
@@ -73,11 +111,21 @@ const main = async () => {
   assert(subListing.ok === true && subListing.entries.some(e => e.name === 'nested.txt'), 'nested.txt missing')
   console.log('sftp list ok')
 
+  const missingList = waitFor('sftp:list:result', p => p.tab_id === tab_id)
+  socket.emit('sftp:list', { session_id, tab_id, path: dir + '/missing-' + suffix })
+  assert((await missingList).ok === false, 'missing list should fail')
+  console.log('sftp list error ok')
+
   const inline = waitFor('sftp:download:result', p => p.tab_id === tab_id)
   socket.emit('sftp:download', { session_id, tab_id, path: dir + '/hello.txt' })
   const download = await inline
   assert(download.ok === true && Buffer.from(download.data, 'base64').toString() === 'hello sftp\n', 'inline download mismatch')
   console.log('sftp inline download ok')
+
+  const emptyDownload = waitFor('sftp:error', p => p.tab_id === tab_id)
+  socket.emit('sftp:download', { session_id, tab_id, path: '' })
+  assert((await emptyDownload).code === 'INVALID_REQUEST', 'empty download should fail')
+  console.log('sftp download error ok')
 
   const streamed = await fetch(
     `${url}/sftp/download?session_id=${session_id}&tab_id=${tab_id}&path=${encodeURIComponent(dir + '/hello.txt')}`,
@@ -114,6 +162,26 @@ const main = async () => {
   assert((await chown).ok === true, 'chown failed')
   console.log('sftp chmod/chown ok')
 
+  const badChmod = waitFor('sftp:chmod:result', p => p.tab_id === tab_id)
+  socket.emit('sftp:chmod', { session_id, tab_id, path: dir + '/renamed-' + suffix + '.txt', mode: 0o10000 })
+  assert((await badChmod).ok === false, 'invalid chmod should fail')
+  const badChown = waitFor('sftp:chown:result', p => p.tab_id === tab_id)
+  socket.emit('sftp:chown', { session_id, tab_id, path: dir + '/renamed-' + suffix + '.txt', uid: 'bad', gid: 1 })
+  assert((await badChown).ok === false, 'invalid chown should fail')
+  const badMkdir = waitFor('sftp:error', p => p.tab_id === tab_id)
+  socket.emit('sftp:mkdir', { session_id, tab_id, path: dir + '/missing-parent-' + suffix + '/child' })
+  assert((await badMkdir).code, 'empty mkdir should fail')
+  const badMkdirs = waitFor('sftp:mkdirs:result', p => p.tab_id === tab_id)
+  socket.emit('sftp:mkdirs', { session_id, tab_id, request_id: 'bad-mkdirs', paths: [] })
+  assert((await badMkdirs).ok === false, 'empty mkdirs should fail')
+  const badRename = waitFor('sftp:error', p => p.tab_id === tab_id)
+  socket.emit('sftp:rename', { session_id, tab_id, old_path: dir + '/missing-rename-' + suffix, new_path: dir + '/renamed-target-' + suffix })
+  assert((await badRename).code, 'empty rename should fail')
+  const badDelete = waitFor('sftp:delete:result', p => p.tab_id === tab_id)
+  socket.emit('sftp:delete', { session_id, tab_id, paths: [dir + '/missing-delete-' + suffix] })
+  assert((await badDelete).ok === false, 'missing delete should fail')
+  console.log('sftp validation errors ok')
+
   // Upload a 300 KiB body through the real chunked protocol.
   const payload = Buffer.alloc(300 * 1024)
   for (let index = 0; index < payload.length; index += 1) payload[index] = index % 251
@@ -134,6 +202,47 @@ const main = async () => {
   })
   assert(complete.response.ok, `upload complete failed ${complete.response.status} ${complete.text}`)
   console.log('upload engine ok')
+
+  const invalidInit = await request(`/_upload/init?session_id=${session_id}&tab_id=${tab_id}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ filename: 'invalid-' + suffix + '.bin', size: 10, dir }),
+  })
+  assert(invalidInit.response.ok, `invalid upload init failed ${invalidInit.text}`)
+  const invalidId = invalidInit.json.upload_id
+  const badOffset = await request(`/_upload/${invalidId}?session_id=${session_id}&tab_id=${tab_id}&offset=11`, {
+    method: 'PUT',
+    body: Buffer.alloc(1),
+  })
+  assert(badOffset.response.status === 400, `expected invalid offset, got ${badOffset.response.status}`)
+  const tooLarge = await request(`/_upload/${invalidId}?session_id=${session_id}&tab_id=${tab_id}&offset=0`, {
+    method: 'PUT',
+    body: Buffer.alloc(11),
+  })
+  assert(tooLarge.response.status === 413, `expected too large, got ${tooLarge.response.status}`)
+  const status = await request(`/_upload/${invalidId}?session_id=${session_id}&tab_id=${tab_id}`)
+  assert(status.response.ok && status.json.size === 10, 'upload status failed')
+  const wrongOwner = await request(`/_upload/${invalidId}?session_id=wrong&tab_id=${tab_id}`, {
+    method: 'DELETE',
+  })
+  assert(wrongOwner.response.status === 403, `expected owner mismatch, got ${wrongOwner.response.status}`)
+  const cancelled = await request(`/_upload/${invalidId}?session_id=${session_id}&tab_id=${tab_id}`, {
+    method: 'DELETE',
+  })
+  assert(cancelled.response.ok, `cancel failed ${cancelled.text}`)
+
+  const dirInit = await request(`/_upload/init?session_id=${session_id}&tab_id=${tab_id}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ filename: 'sub', size: 0, dir }),
+  })
+  assert(dirInit.response.ok, `directory init failed ${dirInit.text}`)
+  const dirComplete = await request(
+    `/_upload/${dirInit.json.upload_id}/complete?session_id=${session_id}&tab_id=${tab_id}`,
+    { method: 'POST' },
+  )
+  assert(dirComplete.response.status === 400, `expected directory destination refusal, got ${dirComplete.response.status}`)
+  console.log('upload validation errors ok')
 
   const uploaded = await fetch(
     `${url}/sftp/download?session_id=${session_id}&tab_id=${tab_id}&path=${encodeURIComponent(dir + '/uploaded-' + suffix + '.bin')}`,

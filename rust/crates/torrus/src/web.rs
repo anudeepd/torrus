@@ -1535,6 +1535,10 @@ mod tests {
     }
 
     fn test_state() -> (AppState, tempfile::TempDir) {
+        test_state_with_private(true)
+    }
+
+    fn test_state_with_private(allow_private_hosts: bool) -> (AppState, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let config = crate::config::Config {
             bind_host: "127.0.0.1".parse().unwrap(),
@@ -1542,7 +1546,7 @@ mod tests {
             known_hosts: dir.path().join("known_hosts"),
             sessions_file: dir.path().join("sessions.json"),
             api_token: Some("test-token".to_string()),
-            allow_private_hosts: true,
+            allow_private_hosts,
             connect_timeout: Duration::from_secs(1),
             max_sessions: 2,
             upload_max_sessions: 2,
@@ -1768,6 +1772,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn upload_wrappers_forward_missing_sessions() {
+        let (state, _dir) = test_state();
+        let query = Query(HashMap::new());
+        assert_eq!(
+            upload_put(
+                State(state.clone()),
+                axum::extract::Path("missing".to_string()),
+                query.clone(),
+                Body::empty()
+            )
+            .await
+            .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            upload_complete(
+                State(state.clone()),
+                axum::extract::Path("missing".to_string()),
+                query
+            )
+            .await
+            .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            sftp_http_error(SftpError::not_found("/x")).status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            sftp_http_error(SftpError::permission("/x")).status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            sftp_http_error(SftpError::invalid("x")).status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            sftp_http_error(SftpError::connection_closed()).status(),
+            StatusCode::BAD_GATEWAY
+        );
+    }
+
+    #[tokio::test]
+    async fn api_create_session_rejects_private_and_invalid_targets() {
+        let (state, _dir) = test_state();
+        let (private, _private_dir) = test_state_with_private(false);
+        assert_eq!(
+            api_create_session(
+                State(private),
+                token_headers(),
+                Json(json!({"host": "127.0.0.1", "username": "u"}))
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            api_create_session(
+                State(state.clone()),
+                token_headers(),
+                Json(json!({"host": "example.com", "username": "u", "port": 0}))
+            )
+            .await
+            .status(),
+            StatusCode::BAD_REQUEST
+        );
+        let mut bad_events = HeaderMap::new();
+        bad_events.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer wrong"),
+        );
+        assert_eq!(
+            api_events(State(state.clone()), bad_events, Query(HashMap::new()))
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let events = api_events(State(state), token_headers(), Query(HashMap::new())).await;
+        assert_eq!(events.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
     async fn upload_and_sftp_http_errors_are_covered() {
         let (state, _dir) = test_state();
         let bad_json = Request::builder().body(Body::from("not-json")).unwrap();
@@ -1872,9 +1958,23 @@ mod tests {
             StatusCode::NOT_FOUND
         );
         assert_eq!(
-            serve_fallback(Uri::from_static("/missing"), Extension(nonce))
+            serve_fallback(Uri::from_static("/missing"), Extension(nonce.clone()))
                 .await
                 .status(),
+            StatusCode::OK
+        );
+        let asset = ASSETS
+            .get_dir("assets")
+            .unwrap()
+            .files()
+            .next()
+            .unwrap()
+            .path()
+            .to_string_lossy()
+            .to_string();
+        let asset_uri: Uri = format!("/{asset}").parse().unwrap();
+        assert_eq!(
+            serve_fallback(asset_uri, Extension(nonce)).await.status(),
             StatusCode::OK
         );
 
