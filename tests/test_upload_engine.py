@@ -231,7 +231,7 @@ def test_upload_router_validates_init_and_reports_limits():
     app, store, _, _ = app_with_router()
     store.max_sessions_per_user = 0
     with TestClient(app) as client:
-        assert client.post("/_upload/init", data="{bad").status_code == 400
+        assert client.post("/_upload/init", content=b"{bad").status_code == 400
         assert client.post("/_upload/init", json=[]).status_code == 400
 
     app, store, _, _ = app_with_router()
