@@ -32,6 +32,10 @@ pub struct Config {
     pub strict_host_keys: bool,
     pub known_hosts: PathBuf,
     pub tmux: TmuxMode,
+    /// Try the local SSH agent for outbound authentication.
+    pub ssh_agent: bool,
+    /// Private keys tried when password/agent authentication does not succeed.
+    pub ssh_identity_files: Vec<PathBuf>,
 
     pub replay_bytes: usize,
     pub max_sessions: usize,
@@ -55,6 +59,10 @@ pub struct Config {
 
     pub socket_max_payload: u64,
     pub dev_mode: bool,
+    /// Bearer token for the agent API. The API is disabled when unset.
+    pub api_token: Option<String>,
+    /// Maintain terminal state for browser sessions (enables capture/search).
+    pub capture_sessions: bool,
 }
 
 impl Default for Config {
@@ -70,6 +78,8 @@ impl Default for Config {
             strict_host_keys: false,
             known_hosts: default_known_hosts(),
             tmux: TmuxMode::Auto,
+            ssh_agent: true,
+            ssh_identity_files: default_identity_files(),
             replay_bytes: 10 * 1024,
             max_sessions: 1024,
             max_sessions_per_sid: 20,
@@ -89,6 +99,10 @@ impl Default for Config {
             upload_max_sessions: 512,
             socket_max_payload: 10 * 1024 * 1024,
             dev_mode: false,
+            api_token: std::env::var("TORRUS_API_TOKEN")
+                .ok()
+                .filter(|value| !value.is_empty()),
+            capture_sessions: env_flag("TORRUS_CAPTURE", false),
         }
     }
 }
@@ -120,6 +134,15 @@ impl Config {
             .unwrap_or(false)
         {
             cfg.tmux = TmuxMode::Off;
+        }
+        cfg.ssh_agent = env_flag("TORRUS_SSH_AGENT", true);
+        if let Ok(raw) = std::env::var("TORRUS_SSH_IDENTITY") {
+            cfg.ssh_identity_files = raw
+                .split([',', ':'])
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(|value| PathBuf::from(value).expand_home())
+                .collect();
         }
         cfg.dev_mode = env_flag("TORRUS_DEV", false);
 
@@ -234,6 +257,31 @@ fn default_known_hosts() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| home_dir().join(".local").join("state"));
     base.join("torrus").join("known_hosts")
+}
+
+fn default_identity_files() -> Vec<PathBuf> {
+    let ssh = home_dir().join(".ssh");
+    ["id_ed25519", "id_ecdsa", "id_rsa"]
+        .into_iter()
+        .map(|name| ssh.join(name))
+        .collect()
+}
+
+trait ExpandHome {
+    fn expand_home(self) -> PathBuf;
+}
+
+impl ExpandHome for PathBuf {
+    fn expand_home(self) -> PathBuf {
+        let raw = self.to_string_lossy();
+        if raw == "~" {
+            return home_dir();
+        }
+        if let Some(rest) = raw.strip_prefix("~/") {
+            return home_dir().join(rest);
+        }
+        self
+    }
 }
 
 pub fn home_dir() -> PathBuf {

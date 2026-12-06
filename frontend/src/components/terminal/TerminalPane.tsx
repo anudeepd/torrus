@@ -3,6 +3,9 @@ import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import { WebLinksAddon } from '@xterm/addon-web-links'
 import { SearchAddon } from '@xterm/addon-search'
+import { WebglAddon } from '@xterm/addon-webgl'
+import { LigaturesAddon } from '@xterm/addon-ligatures'
+import { ImageAddon } from '@xterm/addon-image'
 import { ChevronDown, ChevronUp, LoaderCircle, X } from 'lucide-react'
 import { AnimatePresence } from 'motion/react'
 import * as m from 'motion/react-m'
@@ -515,6 +518,28 @@ export default function TerminalPane({ tabId, isActive, focused, socket }: Termi
         })
 
         term.open(termContainer)
+        // GPU text rendering with a canvas fallback. Ligatures and inline
+        // images are best-effort: a font/browser that cannot support them
+        // must never take down the terminal.
+        try {
+          term.loadAddon(new LigaturesAddon())
+        } catch (error) {
+          console.warn('Ligatures unavailable', error)
+        }
+        try {
+          // Load WebGL after ligatures so its texture atlas picks up the
+          // ligature font-feature settings.
+          const webgl = new WebglAddon()
+          webgl.onContextLoss(() => webgl.dispose())
+          term.loadAddon(webgl)
+        } catch (error) {
+          console.warn('WebGL renderer unavailable; using the canvas renderer', error)
+        }
+        try {
+          term.loadAddon(new ImageAddon())
+        } catch (error) {
+          console.warn('Inline image support unavailable', error)
+        }
         const selectionOverlay = clipScrolledOutSelection(term, termContainer)
         fitAndEmitResize(term, fitAddon)
 

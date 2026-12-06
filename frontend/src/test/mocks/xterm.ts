@@ -158,3 +158,22 @@ vi.mock('@xterm/addon-search', () => ({
 vi.mock('@xterm/addon-unicode11', () => ({
   Unicode11Addon: MockUnicode11Addon,
 }))
+
+vi.mock('@xterm/addon-webgl', () => ({
+  WebglAddon: class {
+    onContextLoss() {}
+    dispose() {}
+  },
+}))
+
+vi.mock('@xterm/addon-ligatures', () => ({
+  LigaturesAddon: class {
+    dispose() {}
+  },
+}))
+
+vi.mock('@xterm/addon-image', () => ({
+  ImageAddon: class {
+    dispose() {}
+  },
+}))

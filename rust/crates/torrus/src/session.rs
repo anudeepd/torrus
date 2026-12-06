@@ -12,7 +12,8 @@
 //! reliability property the Python server implemented with a thread pool, but
 //! here an idle session costs a parked async task instead of a worker thread.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::num::NonZeroU16;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -22,10 +23,15 @@ use bytes::Bytes;
 use dashmap::DashMap;
 use parking_lot::{Mutex as SyncMutex, RwLock};
 use russh::client::{self, Handle};
+use russh::keys::agent::AgentIdentity;
+use russh::keys::agent::client::AgentClient;
+use russh::keys::{
+    Algorithm, PrivateKeyWithHashAlg, PublicKey, load_openssh_certificate, load_secret_key,
+};
 use russh::{ChannelMsg, ChannelReadHalf, ChannelWriteHalf};
 use serde::Serialize;
 use socketioxide::extract::SocketRef;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::AbortHandle;
 
 use crate::config::{Config, TmuxMode};
@@ -67,6 +73,7 @@ pub struct ConnectRequest {
     pub password: Zeroizing<String>,
     pub cols: u32,
     pub rows: u32,
+    pub capture: bool,
 }
 
 impl std::fmt::Debug for ConnectRequest {
@@ -81,11 +88,6 @@ impl std::fmt::Debug for ConnectRequest {
             .field("rows", &self.rows)
             .finish()
     }
-}
-
-struct Attachment {
-    sid: String,
-    socket: SocketRef,
 }
 
 pub struct Session {
@@ -106,10 +108,38 @@ pub struct Session {
     output: SyncMutex<OutputRing>,
     input_tx: mpsc::Sender<Bytes>,
     control_tx: mpsc::Sender<ControlRequest>,
-    attached: RwLock<Option<Attachment>>,
+    attached: RwLock<HashMap<String, SocketRef>>,
     reader_abort: std::sync::OnceLock<AbortHandle>,
     writer_abort: std::sync::OnceLock<AbortHandle>,
+    capture: Option<SyncMutex<vt100::Parser>>,
+    closed_notify: Notify,
     _permit: OwnedSemaphorePermit,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CaptureSnapshot {
+    pub text: String,
+    pub rows: u16,
+    pub cols: u16,
+    pub cursor_row: u16,
+    pub cursor_col: u16,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SessionInfo {
+    pub session_id: String,
+    pub tab_id: String,
+    pub stream_id: String,
+    pub generation: u64,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub rows: u32,
+    pub cols: u32,
+    pub attached: usize,
+    pub closed: bool,
+    pub idle_seconds: u64,
+    pub capture: bool,
 }
 
 pub struct ControlRequest {
@@ -164,7 +194,11 @@ impl Session {
     }
 
     fn mark_closed(&self) -> bool {
-        !self.closed.swap(true, Ordering::AcqRel)
+        let was_open = !self.closed.swap(true, Ordering::AcqRel);
+        if was_open {
+            self.closed_notify.notify_waiters();
+        }
+        was_open
     }
 
     async fn publish(&self, data: Bytes) {
@@ -172,15 +206,18 @@ impl Session {
             return;
         }
         self.touch();
-        let (offset, socket) = {
+        if let Some(capture) = &self.capture {
+            capture.lock().process(&data);
+        }
+        let (offset, sockets) = {
             let mut output = self.output.lock();
             output.append(data.clone());
-            (output.len(), self.snapshot_attachment())
+            (output.len(), self.snapshot_attachments())
         };
-        if let Some((sid, socket)) = socket {
+        for (sid, socket) in sockets {
             let payload = OutputPayload {
                 tab_id: &self.key.tab_id,
-                data,
+                data: data.clone(),
                 offset,
                 stream: &self.stream_id,
                 reset: None,
@@ -193,18 +230,16 @@ impl Session {
         }
     }
 
-    fn snapshot_attachment(&self) -> Option<(String, SocketRef)> {
+    fn snapshot_attachments(&self) -> Vec<(String, SocketRef)> {
         self.attached
             .read()
-            .as_ref()
-            .map(|a| (a.sid.clone(), a.socket.clone()))
+            .iter()
+            .map(|(sid, socket)| (sid.clone(), socket.clone()))
+            .collect()
     }
 
     pub fn detach(&self, sid: &str) {
-        let mut attached = self.attached.write();
-        if attached.as_ref().is_some_and(|a| a.sid == sid) {
-            *attached = None;
-        }
+        self.attached.write().remove(sid);
     }
 
     /// Re-attach a browser socket and replay output.
@@ -221,13 +256,9 @@ impl Session {
             return ("dead", false);
         }
         self.touch();
-        {
-            let mut attached = self.attached.write();
-            *attached = Some(Attachment {
-                sid: sid.to_string(),
-                socket: socket.clone(),
-            });
-        }
+        self.attached
+            .write()
+            .insert(sid.to_string(), socket.clone());
 
         let (chunks, snapshot, total, reset) = {
             let output = self.output.lock();
@@ -315,8 +346,84 @@ impl Session {
         let rows = rows.clamp(1, 1000);
         self.cols.store(cols, Ordering::Relaxed);
         self.rows.store(rows, Ordering::Relaxed);
+        if let Some(capture) = &self.capture {
+            let rows = NonZeroU16::new(rows.min(u16::MAX as u32) as u16).unwrap_or(NonZeroU16::MIN);
+            let cols = NonZeroU16::new(cols.min(u16::MAX as u32) as u16).unwrap_or(NonZeroU16::MIN);
+            capture.lock().set_size(rows, cols);
+        }
         if self.is_alive() {
             let _ = self.writer.window_change(cols, rows, 0, 0).await;
+        }
+    }
+
+    pub fn capture_enabled(&self) -> bool {
+        self.capture.is_some()
+    }
+
+    pub fn capture_snapshot(&self) -> Option<CaptureSnapshot> {
+        let capture = self.capture.as_ref()?;
+        let parser = capture.lock();
+        let screen = parser.screen();
+        let (rows, cols) = screen.size();
+        let (cursor_row, cursor_col) = screen.cursor_position();
+        Some(CaptureSnapshot {
+            text: screen.contents(),
+            rows: rows.get(),
+            cols: cols.get(),
+            cursor_row,
+            cursor_col,
+        })
+    }
+
+    /// Bytes the caller has not read yet. When the caller has fallen outside
+    /// the replay window, `reset` is true and the returned bytes are a
+    /// sanitized snapshot rather than a delta.
+    pub fn output_since(&self, offset: u64) -> (u64, Bytes, bool) {
+        let output = self.output.lock();
+        if let Some(chunks) = output.chunks_from(offset) {
+            let mut data = Vec::new();
+            for (_, chunk) in chunks {
+                data.extend_from_slice(&chunk);
+            }
+            (output.len(), Bytes::from(data), false)
+        } else {
+            (output.len(), sanitize_replay(&output.snapshot()), true)
+        }
+    }
+
+    pub fn attached_count(&self) -> usize {
+        self.attached.read().len()
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    pub async fn wait_closed(&self, timeout: Duration) -> bool {
+        // Register before the check: Notify does not retain a notification for
+        // a waiter that arrives after the close, so the order matters.
+        let notified = self.closed_notify.notified();
+        if self.is_closed() {
+            return true;
+        }
+        tokio::time::timeout(timeout, notified).await.is_ok() || self.is_closed()
+    }
+
+    pub fn info(&self) -> SessionInfo {
+        SessionInfo {
+            session_id: self.key.session_id.clone(),
+            tab_id: self.key.tab_id.clone(),
+            stream_id: self.stream_id.clone(),
+            generation: self.generation,
+            host: self.host.clone(),
+            port: self.port,
+            username: self.username.clone(),
+            rows: self.rows.load(Ordering::Relaxed),
+            cols: self.cols.load(Ordering::Relaxed),
+            attached: self.attached_count(),
+            closed: self.is_closed(),
+            idle_seconds: self.idle_for().as_secs(),
+            capture: self.capture.is_some(),
         }
     }
 
@@ -368,7 +475,8 @@ impl Session {
         if !self.mark_closed() {
             return false;
         }
-        if let Some((_sid, socket)) = self.snapshot_attachment() {
+        let attached = std::mem::take(&mut *self.attached.write());
+        for (_sid, socket) in attached {
             let payload = ClosedPayload {
                 tab_id: &self.key.tab_id,
                 reason,
@@ -542,12 +650,50 @@ impl SessionManager {
             Ok(permit) => permit,
             Err(_) => return Err(SshFailure::capacity()),
         };
-        self.connect_inner(socket, req.clone(), permit).await
+        self.connect_inner(Some(socket), req.clone(), permit).await
+    }
+
+    pub async fn connect_api(
+        self: &Arc<Self>,
+        req: ConnectRequest,
+    ) -> Result<Arc<Session>, SshFailure> {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err(SshFailure::new(
+                "server_shutting_down",
+                "The server is shutting down.",
+            ));
+        }
+        {
+            let mut pending = self.pending.lock();
+            if pending.contains(&req.key) {
+                return Err(SshFailure::new(
+                    "connect_in_progress",
+                    "Connection already in progress.",
+                ));
+            }
+            pending.insert(req.key.clone());
+        }
+        let _pending = PendingGuard {
+            pending: &self.pending,
+            key: req.key.clone(),
+        };
+        let permit = match self.permits.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => return Err(SshFailure::capacity()),
+        };
+        self.connect_inner(None, req, permit).await
+    }
+
+    pub fn list(&self) -> Vec<SessionInfo> {
+        self.sessions
+            .iter()
+            .map(|entry| entry.value().info())
+            .collect()
     }
 
     async fn connect_inner(
         self: &Arc<Self>,
-        socket: &SocketRef,
+        socket: Option<&SocketRef>,
         req: ConnectRequest,
         permit: OwnedSemaphorePermit,
     ) -> Result<Arc<Session>, SshFailure> {
@@ -608,15 +754,20 @@ impl SessionManager {
             }
         };
 
-        let auth = tokio::time::timeout(
+        let authenticated = tokio::time::timeout(
             self.config.connect_timeout,
-            handle.authenticate_password(req.username.clone(), req.password.as_str()),
+            authenticate_outbound(
+                &mut handle,
+                &req.username,
+                req.password.as_str(),
+                &self.config,
+            ),
         )
         .await;
-        match auth {
-            Ok(Ok(result)) if result.success() => {}
-            Ok(Ok(_)) => return Err(SshFailure::auth_failed()),
-            Ok(Err(err)) => return Err(map_ssh_error(&err)),
+        match authenticated {
+            Ok(Ok(true)) => {}
+            Ok(Ok(false)) => return Err(SshFailure::auth_failed()),
+            Ok(Err(err)) => return Err(err),
             Err(_) => return Err(SshFailure::timeout()),
         }
 
@@ -646,9 +797,11 @@ impl SessionManager {
                 permit,
             )
             .await;
-        let sid = socket.id.to_string();
-        self.note_sid(&sid, &session.key);
-        let _ = session.restore(&sid, socket, None);
+        if let Some(socket) = socket {
+            let sid = socket.id.to_string();
+            self.note_sid(&sid, &session.key);
+            let _ = session.restore(&sid, socket, None);
+        }
         Ok(session)
     }
 
@@ -691,6 +844,7 @@ impl SessionManager {
             password: Zeroizing::new(String::new()),
             cols,
             rows,
+            capture: source.capture_enabled(),
         };
         let session = self
             .register(
@@ -739,9 +893,17 @@ impl SessionManager {
             output: SyncMutex::new(output),
             input_tx,
             control_tx,
-            attached: RwLock::new(None),
+            attached: RwLock::new(HashMap::new()),
             reader_abort: std::sync::OnceLock::new(),
             writer_abort: std::sync::OnceLock::new(),
+            capture: req.capture.then(|| {
+                let rows =
+                    NonZeroU16::new(req.rows.clamp(1, 1000) as u16).unwrap_or(NonZeroU16::MIN);
+                let cols =
+                    NonZeroU16::new(req.cols.clamp(1, 1000) as u16).unwrap_or(NonZeroU16::MIN);
+                SyncMutex::new(vt100::Parser::new(rows, cols, 10_000))
+            }),
+            closed_notify: Notify::new(),
             _permit: permit,
         });
         self.sessions.insert(req.key.clone(), session.clone());
@@ -788,12 +950,15 @@ impl SessionManager {
 
     async fn finish_reader(&self, session: &Arc<Session>, key: &SessionKey, reason: &str) {
         let already_closed = !session.mark_closed();
-        if !already_closed && let Some((_sid, socket)) = session.snapshot_attachment() {
-            let payload = ClosedPayload {
-                tab_id: &session.key.tab_id,
-                reason,
-            };
-            let _ = socket.emit("ssh:closed", &payload);
+        if !already_closed {
+            let attached = std::mem::take(&mut *session.attached.write());
+            for (_sid, socket) in attached {
+                let payload = ClosedPayload {
+                    tab_id: &session.key.tab_id,
+                    reason,
+                };
+                let _ = socket.emit("ssh:closed", &payload);
+            }
         }
         if let Some(abort) = session.writer_abort.get() {
             abort.abort();
@@ -1049,6 +1214,139 @@ fn tmux_name(key: &SessionKey) -> String {
             .collect()
     };
     format!("sc_{}_{}", clean(&key.session_id), clean(&key.tab_id))
+}
+
+async fn authenticate_outbound(
+    handle: &mut Handle<ClientHandler>,
+    username: &str,
+    password: &str,
+    config: &Config,
+) -> Result<bool, SshFailure> {
+    if !password.is_empty() {
+        match handle
+            .authenticate_password(username.to_string(), password)
+            .await
+        {
+            Ok(result) if result.success() => return Ok(true),
+            Ok(_) => {}
+            Err(err) => return Err(map_ssh_error(&err)),
+        }
+    }
+    if config.ssh_agent && try_agent(handle, username).await {
+        return Ok(true);
+    }
+    if try_identity_files(handle, username, &config.ssh_identity_files).await {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+async fn try_agent(handle: &mut Handle<ClientHandler>, username: &str) -> bool {
+    let mut agent = match AgentClient::connect_env().await {
+        Ok(agent) => agent,
+        Err(err) => {
+            tracing::debug!(%err, "SSH agent unavailable");
+            return false;
+        }
+    };
+    let identities = match agent.request_identities().await {
+        Ok(identities) => identities,
+        Err(err) => {
+            tracing::debug!(%err, "SSH agent identity request failed");
+            return false;
+        }
+    };
+    for identity in identities {
+        let (key, cert) = match &identity {
+            AgentIdentity::PublicKey { key, .. } => (key.clone(), None),
+            AgentIdentity::Certificate { certificate, .. } => (
+                PublicKey::new(certificate.public_key().clone(), ""),
+                Some(certificate.clone()),
+            ),
+        };
+        let hash_alg = match key.algorithm() {
+            Algorithm::Rsa { .. } => handle
+                .best_supported_rsa_hash()
+                .await
+                .ok()
+                .flatten()
+                .flatten(),
+            _ => None,
+        };
+        let result = if let Some(cert) = cert {
+            handle
+                .authenticate_certificate_with(username.to_string(), cert, hash_alg, &mut agent)
+                .await
+                .map(|result| result.success())
+        } else {
+            handle
+                .authenticate_publickey_with(username.to_string(), key, hash_alg, &mut agent)
+                .await
+                .map(|result| result.success())
+        };
+        match result {
+            Ok(true) => return true,
+            Ok(false) => {}
+            Err(err) => tracing::debug!(%err, "SSH agent authentication attempt failed"),
+        }
+    }
+    false
+}
+
+async fn try_identity_files(
+    handle: &mut Handle<ClientHandler>,
+    username: &str,
+    paths: &[std::path::PathBuf],
+) -> bool {
+    for path in paths {
+        if !path.exists() {
+            continue;
+        }
+        let key = match load_secret_key(path, None) {
+            Ok(key) => key,
+            Err(err) => {
+                tracing::debug!(path = %path.display(), %err, "could not load SSH identity");
+                continue;
+            }
+        };
+        let hash_alg = handle
+            .best_supported_rsa_hash()
+            .await
+            .ok()
+            .flatten()
+            .flatten();
+        let key = PrivateKeyWithHashAlg::new(std::sync::Arc::new(key), hash_alg);
+        let cert_path = path.with_file_name(format!(
+            "{}-cert.pub",
+            path.file_name().unwrap_or_default().to_string_lossy()
+        ));
+        if cert_path.exists()
+            && let Ok(cert) = load_openssh_certificate(&cert_path)
+        {
+            match handle
+                .authenticate_openssh_cert(username.to_string(), key, cert)
+                .await
+            {
+                Ok(result) if result.success() => return true,
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::debug!(path = %cert_path.display(), %err, "SSH certificate authentication failed")
+                }
+            }
+            continue;
+        }
+        match handle
+            .authenticate_publickey(username.to_string(), key)
+            .await
+        {
+            Ok(result) if result.success() => return true,
+            Ok(_) => {}
+            Err(err) => {
+                tracing::debug!(path = %path.display(), %err, "SSH key authentication failed")
+            }
+        }
+    }
+    false
 }
 
 fn client_config() -> client::Config {
