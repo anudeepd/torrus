@@ -44,6 +44,31 @@ jobs:
       - name: Build release
         run: cargo build --release -p torrus --features ldap
 
+  windows:
+    name: Windows
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Lint
+        run: cargo clippy --all-targets --features ldap -- -D warnings
+      - name: Test
+        run: cargo test --all-targets
+      - name: Test LDAP feature
+        run: cargo test --features ldap
+      - name: Build release
+        run: cargo build --release -p torrus --features ldap
+
   frontend:
     name: Frontend
     runs-on: ubuntu-latest

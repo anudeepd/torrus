@@ -317,17 +317,11 @@ impl Config {
 }
 
 fn default_sessions_file() -> PathBuf {
-    let base = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home_dir().join(".local").join("state"));
-    base.join("torrus").join("sessions.json")
+    state_dir().join("torrus").join("sessions.json")
 }
 
 fn default_known_hosts() -> PathBuf {
-    let base = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home_dir().join(".local").join("state"));
-    base.join("torrus").join("known_hosts")
+    state_dir().join("torrus").join("known_hosts")
 }
 
 fn default_identity_files() -> Vec<PathBuf> {
@@ -348,17 +342,43 @@ impl ExpandHome for PathBuf {
         if raw == "~" {
             return home_dir();
         }
-        if let Some(rest) = raw.strip_prefix("~/") {
+        if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
             return home_dir().join(rest);
         }
         self
     }
 }
 
+/// The user's home directory. Windows exposes `USERPROFILE` rather than `HOME`.
 pub fn home_dir() -> PathBuf {
     std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Per-user application state. XDG on Unix, `LOCALAPPDATA` on Windows.
+pub fn state_dir() -> PathBuf {
+    if let Some(path) = std::env::var_os("XDG_STATE_HOME") {
+        return PathBuf::from(path);
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(path) = std::env::var_os("LOCALAPPDATA") {
+        return PathBuf::from(path);
+    }
+    home_dir().join(".local").join("state")
+}
+
+/// Per-user application data. XDG on Unix, `LOCALAPPDATA` on Windows.
+pub fn data_dir() -> PathBuf {
+    if let Some(path) = std::env::var_os("XDG_DATA_HOME") {
+        return PathBuf::from(path);
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(path) = std::env::var_os("LOCALAPPDATA") {
+        return PathBuf::from(path);
+    }
+    home_dir().join(".local").join("share")
 }
 
 fn env_flag(name: &str, default: bool) -> bool {

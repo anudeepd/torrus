@@ -208,19 +208,22 @@ fn describe_entry(key_type: &str, blob: &str) -> String {
 }
 
 fn system_known_hosts() -> Vec<PathBuf> {
+    #[cfg(not(target_os = "windows"))]
     let mut paths = vec![
         PathBuf::from("/etc/ssh/ssh_known_hosts"),
         PathBuf::from("/etc/ssh/ssh_known_hosts2"),
     ];
-    paths.extend(
-        std::env::var_os("HOME")
-            .map(|home| {
-                let ssh = PathBuf::from(home).join(".ssh");
-                vec![ssh.join("known_hosts"), ssh.join("known_hosts2")]
-            })
-            .into_iter()
-            .flatten(),
-    );
+    #[cfg(target_os = "windows")]
+    let mut paths = {
+        let program_data = std::env::var_os("ProgramData")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("C:/ProgramData"));
+        let ssh = program_data.join("ssh");
+        vec![ssh.join("ssh_known_hosts"), ssh.join("ssh_known_hosts2")]
+    };
+    let ssh = crate::config::home_dir().join(".ssh");
+    paths.push(ssh.join("known_hosts"));
+    paths.push(ssh.join("known_hosts2"));
     paths
 }
 

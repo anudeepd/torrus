@@ -503,13 +503,7 @@ fn default_path() -> PathBuf {
     if let Some(path) = std::env::var_os("TORRUS_AUDIT_DB") {
         return PathBuf::from(path);
     }
-    let base = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local").join("share"))
-        })
-        .unwrap_or_else(|| PathBuf::from("."));
-    base.join("torrus").join("audit.db")
+    crate::config::data_dir().join("torrus").join("audit.db")
 }
 
 fn now() -> String {
