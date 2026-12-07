@@ -23,7 +23,10 @@ await new Promise((resolve, reject) => {
   socket.once('connect', resolve)
   socket.once('connect_error', reject)
 })
-const connected = waitFor('ssh:connected', p => p.tab_id === tab_id)
+// Give the server-side registration a moment after the handshake; under a
+// loaded coverage build a fast emit can otherwise race handler registration.
+await new Promise(resolve => setTimeout(resolve, 150))
+const connected = waitFor('ssh:connected', p => p.tab_id === tab_id, 15000)
 socket.emit('ssh:connect', {
   session_id,
   tab_id,

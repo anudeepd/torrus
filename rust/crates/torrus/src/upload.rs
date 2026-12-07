@@ -407,6 +407,7 @@ impl UploadStore {
     }
 
     /// Destination and size for a still-active upload, used by the audit trail.
+    #[cfg(feature = "ldap")]
     pub fn audit_info(&self, id: &str) -> Option<(String, String, u64)> {
         self.sessions.get(id).map(|session| {
             (

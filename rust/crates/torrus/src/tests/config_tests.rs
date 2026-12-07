@@ -83,6 +83,34 @@ fn cli_overrides_replace_every_optional_field() {
 }
 
 #[test]
+fn trusted_auth_env_is_parsed() {
+    with_env(
+        &[
+            (
+                "TORRUS_TRUSTED_AUTH_PROXIES",
+                Some("127.0.0.1/32, 10.0.0.0/8"),
+            ),
+            ("TORRUS_AUTH_USER_HEADER", Some("X-Auth-Request-User")),
+            ("TORRUS_REQUIRE_AUTH", Some("true")),
+            ("TORRUS_ADMIN_USERS", Some("Alice, bob")),
+        ],
+        || {
+            let config = Config::from_env();
+            assert_eq!(
+                config.trusted_auth_proxies,
+                vec!["127.0.0.1/32", "10.0.0.0/8"]
+            );
+            assert_eq!(config.auth_user_header, "X-Auth-Request-User");
+            assert!(config.require_auth);
+            assert_eq!(config.admin_users, vec!["alice", "bob"]);
+            assert!(config.is_admin("ALICE"));
+            assert!(!config.is_admin("carol"));
+            assert!(!config.is_admin(""));
+        },
+    );
+}
+
+#[test]
 fn public_config_is_stable() {
     let config = Config::default().public_config(false);
     assert!(!config.ldap_enabled);
