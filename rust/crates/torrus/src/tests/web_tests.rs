@@ -110,7 +110,7 @@ fn token_headers() -> HeaderMap {
 #[tokio::test]
 async fn config_health_metrics_and_admin_routes_respond() {
     let (state, _dir) = test_state();
-    let config = api_config().await;
+    let config = api_config(State(state.clone())).await;
     assert_eq!(config.status(), StatusCode::OK);
     assert_eq!(config.headers()[header::CACHE_CONTROL], "no-store");
     assert_eq!(

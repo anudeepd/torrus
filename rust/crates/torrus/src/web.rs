@@ -26,7 +26,7 @@ use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::compression::CompressionLayer;
 use zeroize::Zeroizing;
 
-use crate::config::{Config, public_config};
+use crate::config::Config;
 use crate::error::{SftpError, SshFailure};
 use crate::session::{ConnectRequest, SessionKey, SessionManager, parse_key};
 use crate::sftp::{SftpManager, SftpTab, attachment_disposition};
@@ -158,8 +158,8 @@ pub fn router(state: AppState, io_layer: SocketIoLayer) -> Router {
         .layer(io_layer)
 }
 
-async fn api_config() -> Response {
-    let mut response = Json(public_config()).into_response();
+async fn api_config(State(state): State<AppState>) -> Response {
+    let mut response = Json(state.config.public_config()).into_response();
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));

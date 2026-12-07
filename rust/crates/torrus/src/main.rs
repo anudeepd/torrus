@@ -46,8 +46,8 @@ struct ServeArgs {
     /// Write the server log to a file as well as stderr.
     #[arg(long, value_name = "PATH")]
     log_file: Option<PathBuf>,
-    /// Accepted for CLI compatibility; LDAP is not part of this build.
-    #[arg(long, value_name = "PATH", hide = true)]
+    /// LDAPGate-compatible YAML config. Requires the `ldap` feature.
+    #[arg(long, env = "TORRUS_LDAP_CONFIG", value_name = "PATH")]
     ldap_config: Option<PathBuf>,
 }
 
@@ -56,12 +56,6 @@ async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Command::Serve(args) => {
-            if args.ldap_config.is_some() || std::env::var_os("TORRUS_LDAP_CONFIG").is_some() {
-                anyhow::bail!(
-                    "LDAP authentication is not implemented in this build. \
-                     Unset TORRUS_LDAP_CONFIG / --ldap-config to continue."
-                );
-            }
             let mut config = Config::from_env();
             config.apply_cli(
                 args.host,
@@ -71,6 +65,14 @@ async fn main() -> anyhow::Result<()> {
                 args.ssl_certfile,
                 args.log_file,
             );
+            config.ldap_config = args.ldap_config;
+            #[cfg(not(feature = "ldap"))]
+            if config.ldap_config.is_some() {
+                anyhow::bail!(
+                    "LDAP authentication is not built in. Rebuild with --features ldap, \
+                     or unset --ldap-config / TORRUS_LDAP_CONFIG to continue."
+                );
+            }
             let log_file = config.log_file.clone();
             let _log_guard = init_logging(log_file.as_deref())?;
             torrus::run(config).await

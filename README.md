@@ -37,6 +37,9 @@ frontend works through ordinary reverse proxies without a special transport.
   Prometheus metrics, graceful shutdown, and optional file logging.
 - Bearer-token agent API (`/api/v1`) with create, input, output, resize,
   interrupt, capture, wait, delete, and a lifecycle SSE stream.
+- Optional embedded LDAP authentication, built with `--features ldap`: login
+  form, signed session cookies, Basic auth for CLI clients, allowlist or group
+  checks, and in-process authentication. There is no LDAP sidecar or proxy hop.
 
 ## Quick start
 
@@ -73,6 +76,27 @@ torrus serve --log-file /var/log/torrus.log
 Pass `--ssl-keyfile` and `--ssl-certfile` together to serve HTTPS directly.
 When TLS ends at a reverse proxy, run Torrus over its private HTTP hop.
 
+## LDAP authentication
+
+Build Torrus with the embedded ldapgate middleware and point it at a
+LDAPGate-compatible YAML file:
+
+```bash
+cargo build --release -p torrus --features ldap
+./rust/target/release/torrus serve \
+  --ldap-config /etc/torrus/ldapgate.yaml
+```
+
+The file uses the same `ldap:` and `proxy:` sections as LDAPGate. Torrus fills
+in its own app name and cookie name, and keeps `/healthz`, `/metrics`, and
+`/api/v1` reachable without a browser session.
+
+Browsers get a login form and a signed session cookie. Scripts and WebDAV-style
+clients can use HTTP Basic credentials. When Torrus sits behind a TLS proxy, set
+`proxy.secure_cookies: true` and list the proxy in `proxy.trusted_proxies` so
+`X-Forwarded-Proto: https` is trusted. For plain-HTTP development only, set
+`secure_cookies: false`.
+
 ## Wheel packaging
 
 Torrus also builds as a pip wheel that carries the same native binary. The wheel
@@ -89,8 +113,8 @@ it on each target platform, or let CI produce the manylinux wheel. `make
 install-smoke` installs a built wheel into a throwaway venv and checks the CLI,
 `/healthz`, and the embedded frontend.
 
-LDAP stays a compile-time feature, not a separate wheel. Once the ldapgate
-middleware is wired into Torrus, build the LDAP-enabled wheel with:
+LDAP stays a compile-time feature, not a separate wheel. Build the LDAP-enabled
+wheel with:
 
 ```bash
 make wheel-ldap
@@ -185,9 +209,10 @@ screenshots.
 
 ## Current scope
 
-LDAP, the admin console, and the command/SFTP audit store are not part
-of this backend. `--ldap-config` and `TORRUS_LDAP_CONFIG` fail closed with a
-clear message instead of serving unauthenticated terminals.
+The admin console and the command/SFTP audit store are not part of this backend.
+LDAP is available only when Torrus is built with `--features ldap`; without that
+feature, `--ldap-config` and `TORRUS_LDAP_CONFIG` fail closed with a clear message
+instead of serving unauthenticated terminals.
 
 ProxyJump/ProxyCommand, port forwarding, application-level per-IP throttling,
 server-side layout sync, shell integration/notifications, and HA/session

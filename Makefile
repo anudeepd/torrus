@@ -1,6 +1,6 @@
 WHEEL_VENV ?= .venv-wheel
 
-.PHONY: build frontend dev frontend-dev test lint check verify-assets wheel wheel-ldap install-smoke clean
+.PHONY: build frontend dev frontend-dev test lint check verify-assets wheel wheel-ldap install-smoke install-smoke-ldap clean
 
 # Build the frontend bundle.
 frontend:
@@ -54,6 +54,9 @@ wheel-ldap: frontend $(WHEEL_VENV)/bin/maturin
 # Install the wheel in a throwaway venv and exercise the real binary.
 install-smoke: wheel
 	python3 scripts/smoke_wheel.py dist
+
+install-smoke-ldap: wheel-ldap
+	python3 scripts/smoke_wheel.py dist-ldap --ldap
 
 clean:
 	cd rust && cargo clean
