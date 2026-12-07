@@ -20,6 +20,8 @@ use russh::keys::{HashAlg, PublicKey};
 use sha1::Sha1;
 use tokio::io::AsyncWriteExt as _;
 
+use crate::util::glob_match;
+
 type HmacSha1 = Hmac<Sha1>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -323,34 +325,6 @@ fn hashed_pattern_matches(pattern: &str, host: &str) -> bool {
     let mut mac = HmacSha1::new_from_slice(&salt).expect("HMAC accepts any key length");
     mac.update(host.as_bytes());
     mac.verify_slice(&expected).is_ok()
-}
-
-/// Small `*`/`?` glob matcher, sufficient for known_hosts patterns.
-fn glob_match(pattern: &str, text: &str) -> bool {
-    let pattern = pattern.as_bytes();
-    let text = text.as_bytes();
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let (mut star, mut mark) = (None, 0usize);
-    while ti < text.len() {
-        if pi < pattern.len() && (pattern[pi] == b'?' || pattern[pi] == text[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < pattern.len() && pattern[pi] == b'*' {
-            star = Some(pi);
-            pi += 1;
-            mark = ti;
-        } else if let Some(star_pi) = star {
-            pi = star_pi + 1;
-            mark += 1;
-            ti = mark;
-        } else {
-            return false;
-        }
-    }
-    while pi < pattern.len() && pattern[pi] == b'*' {
-        pi += 1;
-    }
-    pi == pattern.len()
 }
 
 fn store_host(host: &str, port: u16) -> String {

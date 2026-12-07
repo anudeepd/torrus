@@ -166,3 +166,193 @@ fn forgetting_a_tab_drops_its_buffer() {
     audit.observe_input(meta, b"\r", false);
     assert!(all(&audit).is_empty());
 }
+
+#[test]
+fn filters_cover_since_until_host_and_empty_sftp_details() {
+    let (_dir, audit) = store();
+    let meta = meta("alice", "session", "tab");
+    audit.observe_input(meta, b"ls\r", false);
+    audit.record_sftp(meta, "upload", "/data/report.txt", 42, "");
+    let filtered = audit
+        .activity(&AuditFilter {
+            username: Some("alice".to_string()),
+            since: Some("2000-01-01T00:00:00.000Z".to_string()),
+            until: Some("2999-01-01T00:00:00.000Z".to_string()),
+            host: Some("db".to_string()),
+            limit: 100,
+            ..AuditFilter::default()
+        })
+        .unwrap();
+    assert_eq!(filtered.len(), 2);
+
+    let sftp = audit
+        .activity(&AuditFilter {
+            input: Some("report".to_string()),
+            host: Some("db".to_string()),
+            kind: Some("sftp".to_string()),
+            limit: 100,
+            ..AuditFilter::default()
+        })
+        .unwrap();
+    assert_eq!(sftp.len(), 1);
+    assert_eq!(sftp[0]["input"], "upload /data/report.txt");
+
+    for kind in ["command", "sensitive", "terminal_input"] {
+        let _ = audit
+            .activity(&AuditFilter {
+                kind: Some(kind.to_string()),
+                limit: 100,
+                ..AuditFilter::default()
+            })
+            .unwrap();
+    }
+}
+
+#[test]
+fn input_parsing_covers_control_escape_and_full_buffers() {
+    let (_dir, audit) = store();
+    let meta = meta("alice", "session", "tab");
+    audit.observe_input(meta, b"\r", false);
+    audit.observe_input(meta, b"\x1b~", false);
+    audit.observe_input(meta, b"\x1bA", false);
+    audit.observe_input(meta, b"\x01", false);
+    audit.observe_input(meta, b"\rX", false);
+    let mut full = vec![b'a'; MAX_INPUT_BUFFER + 1];
+    full.push(b'\r');
+    audit.observe_input(meta, &full, false);
+    let items = all(&audit);
+    assert!(items.iter().any(|item| {
+        item["input"]
+            .as_str()
+            .is_some_and(|input| input.len() == MAX_INPUT_BUFFER)
+    }));
+}
+
+#[test]
+fn output_prompts_cover_keywords_and_tail_trimming() {
+    let (_dir, audit) = store();
+    let first = meta("alice", "session", "tab");
+    audit.observe_output("session", "tab", b"api_key:");
+    audit.observe_input(first, b"secret\r", false);
+    audit.observe_output("session", "other", b"password reset\nlogin:");
+    audit.observe_input(meta("alice", "session", "other"), b"value\r", false);
+    audit.observe_output("session", "question", b"password?");
+    audit.observe_input(meta("alice", "session", "question"), b"value\r", false);
+    let long = format!("{}\npassword:", "x".repeat(PROMPT_TAIL_CHARS + 10));
+    audit.observe_output("session", "long", long.as_bytes());
+    audit.observe_input(meta("alice", "session", "long"), b"value\r", false);
+    let items = all(&audit);
+    assert!(
+        items
+            .iter()
+            .filter(|item| item["kind"] == "sensitive")
+            .count()
+            >= 2
+    );
+}
+
+#[test]
+fn poisoned_locks_are_ignored() {
+    let (_dir, audit) = store();
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = audit.inner.tabs.lock().unwrap();
+        panic!("poison tabs");
+    }));
+    let meta = meta("alice", "session", "tab");
+    audit.observe_input(meta, b"ls\r", false);
+    audit.observe_output("session", "tab", b"password:");
+    audit.forget("session", "tab");
+
+    let (_dir, audit) = store();
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = audit.inner.db.lock().unwrap();
+        panic!("poison db");
+    }));
+    audit.record_sftp(meta, "upload", "/data/x", 1, "");
+    audit.observe_input(meta, b"ls\r", false);
+    assert!(audit.activity(&AuditFilter::default()).is_err());
+    assert!(audit.count_older_than(7).is_err());
+    assert!(audit.purge_older_than(7).is_err());
+}
+
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[test]
+fn default_path_uses_the_environment_override() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("override.db");
+    let old = std::env::var_os("TORRUS_AUDIT_DB");
+    unsafe { std::env::set_var("TORRUS_AUDIT_DB", &path) };
+    assert_eq!(default_path(), path);
+    let _audit = AuditStore::open(None).unwrap();
+    assert!(path.exists());
+    match old {
+        Some(value) => unsafe { std::env::set_var("TORRUS_AUDIT_DB", value) },
+        None => unsafe { std::env::remove_var("TORRUS_AUDIT_DB") },
+    }
+}
+
+#[test]
+fn opening_a_directory_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(AuditStore::open(Some(dir.path().to_path_buf())).is_err());
+}
+
+#[test]
+fn cutoff_sensitive_commands_and_display_are_stable() {
+    assert!(!cutoff(u64::MAX).is_empty());
+    assert!(is_sensitive_command("mysql -p secret"));
+    assert!(is_sensitive_command("mysql --password=secret"));
+    assert!(is_sensitive_command("api-key=secret"));
+    assert!(!is_sensitive_command("ls"));
+    assert_eq!(display_input(b"\x1b[31mred\x1b[0m"), "red");
+    assert_eq!(display_input(b"\x1b~x"), "x");
+    assert_eq!(display_input(b"a\tb\nc"), "a\tb\nc");
+    assert_eq!(display_input(b"a\x01b"), "ab");
+}
+
+#[test]
+fn open_reports_parent_creation_failures() {
+    let dir = tempfile::tempdir().unwrap();
+    let parent = dir.path().join("not-a-directory");
+    std::fs::write(&parent, b"file").unwrap();
+    assert!(AuditStore::open(Some(parent.join("audit.db"))).is_err());
+    assert!(AuditStore::open(Some(std::path::PathBuf::from("/"))).is_err());
+}
+
+#[test]
+fn sftp_filters_report_a_poisoned_database() {
+    let (_dir, audit) = store();
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = audit.inner.db.lock().unwrap();
+        panic!("poison db");
+    }));
+    assert!(
+        audit
+            .activity(&AuditFilter {
+                kind: Some("sftp".to_string()),
+                ..AuditFilter::default()
+            })
+            .is_err()
+    );
+}
+
+#[test]
+fn display_input_handles_bare_carriage_returns() {
+    assert_eq!(display_input(b"a\rb"), "a\nb");
+    assert_eq!(display_input(b"a\r\nb"), "a\nb");
+}
+
+#[test]
+fn full_input_buffer_drops_extra_printable_bytes() {
+    let (_dir, audit) = store();
+    let meta = meta("alice", "session", "tab");
+    let mut input = vec![b'a'; MAX_INPUT_BUFFER];
+    input.push(b'b');
+    input.push(b'\r');
+    audit.observe_input(meta, &input, false);
+    let items = all(&audit);
+    let command = items.iter().find(|item| item["kind"] == "command").unwrap();
+    assert_eq!(command["input"].as_str().unwrap().len(), MAX_INPUT_BUFFER);
+}

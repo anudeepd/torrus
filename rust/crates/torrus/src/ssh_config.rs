@@ -10,6 +10,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::config::home_dir;
+use crate::util::glob_match;
 
 #[derive(Debug, Default, Clone)]
 pub struct ResolvedHost {
@@ -121,7 +122,7 @@ fn expand_path(value: &str, base: &Path) -> PathBuf {
     } else {
         PathBuf::from(value)
     };
-    if path.is_absolute() || path.has_root() {
+    if path.has_root() {
         path
     } else {
         base.join(path)
@@ -144,33 +145,6 @@ fn block_matches(patterns: &[String], host: &str) -> bool {
         }
     }
     matched
-}
-
-fn glob_match(pattern: &str, text: &str) -> bool {
-    let pattern = pattern.as_bytes();
-    let text = text.as_bytes();
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let (mut star, mut mark) = (None, 0usize);
-    while ti < text.len() {
-        if pi < pattern.len() && (pattern[pi] == b'?' || pattern[pi] == text[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < pattern.len() && pattern[pi] == b'*' {
-            star = Some(pi);
-            pi += 1;
-            mark = ti;
-        } else if let Some(star_pi) = star {
-            pi = star_pi + 1;
-            mark += 1;
-            ti = mark;
-        } else {
-            return false;
-        }
-    }
-    while pi < pattern.len() && pattern[pi] == b'*' {
-        pi += 1;
-    }
-    pi == pattern.len()
 }
 
 #[cfg(test)]

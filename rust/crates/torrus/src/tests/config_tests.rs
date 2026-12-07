@@ -200,3 +200,54 @@ fn defaults_are_bounded() {
     assert!(cfg.replay_bytes >= 1024);
     assert!(cfg.max_sessions > 0);
 }
+
+#[test]
+fn home_and_data_dir_fallbacks() {
+    with_env(
+        &[
+            ("HOME", None),
+            ("USERPROFILE", None),
+            ("XDG_DATA_HOME", None),
+        ],
+        || {
+            assert_eq!(home_dir(), PathBuf::from("."));
+            assert_eq!(data_dir(), PathBuf::from(".").join(".local").join("share"));
+        },
+    );
+    with_env(&[("XDG_DATA_HOME", Some("/tmp/torrus-data"))], || {
+        assert_eq!(data_dir(), PathBuf::from("/tmp/torrus-data"));
+    });
+}
+
+#[test]
+fn environment_parses_host_port_and_host_key_policy() {
+    with_env(
+        &[
+            ("TORRUS_HOST", Some("127.0.0.2")),
+            ("TORRUS_PORT", Some("1234")),
+            ("TORRUS_SSH_HOST_KEY_POLICY", Some(" strict ")),
+        ],
+        || {
+            let cfg = Config::from_env();
+            assert_eq!(
+                cfg.bind_host,
+                "127.0.0.2".parse::<std::net::IpAddr>().unwrap()
+            );
+            assert_eq!(cfg.bind_port, 1234);
+            assert!(cfg.strict_host_keys);
+        },
+    );
+    with_env(
+        &[
+            ("TORRUS_HOST", Some("not-an-ip")),
+            ("TORRUS_PORT", Some("99999")),
+            ("TORRUS_SSH_HOST_KEY_POLICY", Some("accept-new")),
+        ],
+        || {
+            let cfg = Config::from_env();
+            assert_eq!(cfg.bind_host, Config::default().bind_host);
+            assert_eq!(cfg.bind_port, Config::default().bind_port);
+            assert!(!cfg.strict_host_keys);
+        },
+    );
+}

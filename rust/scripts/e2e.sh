@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # End-to-end checks against the real binary and a disposable SSH server.
-# Usage: rust/scripts/e2e.sh [web-port] [ssh-port-a] [ssh-port-b]
+# Usage: rust/scripts/e2e.sh [web-port] [ssh-port-a] [ssh-port-b] [admin-port]
+# The admin section needs target/debug/torrus-ldap built with --features ldap.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -8,6 +9,9 @@ RUST_DIR="$REPO_ROOT/rust"
 WEB_PORT="${1:-18080}"
 SSH_PORT_A="${2:-12241}"
 SSH_PORT_B="${3:-12242}"
+ADMIN_PORT="${4:-18091}"
+TORRUS_BIN="${TORRUS_BIN:-$RUST_DIR/target/debug/torrus}"
+ADMIN_BIN="${TORRUS_ADMIN_BIN:-$RUST_DIR/target/debug/torrus-ldap}"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/torrus-e2e.XXXXXX")"
 ssh-keygen -q -t ed25519 -N "" -f "$WORK/id_ed25519" >/dev/null
 cat >"$WORK/ssh_config" <<EOF
@@ -43,6 +47,7 @@ json_field() {
 
 start_torrus() {
   TORRUS_SSH_KNOWN_HOSTS="$WORK/known_hosts" \
+  TORRUS_AUDIT_DB="$WORK/audit.db" \
   TORRUS_ALLOW_PRIVATE_HOSTS=true \
   TORRUS_API_TOKEN=test-token \
   TORRUS_SESSIONS_FILE="$WORK/sessions.json" \
@@ -50,7 +55,7 @@ start_torrus() {
   TORRUS_SSH_CONFIG="$WORK/ssh_config" \
   TORRUS_SSH_AGENT=0 \
   TORRUS_LOG_FILE="$WORK/torrus.log" \
-  "$RUST_DIR/target/debug/torrus" serve --no-browser --host 127.0.0.1 --port "$WEB_PORT" \
+  "$TORRUS_BIN" serve --no-browser --host 127.0.0.1 --port "$WEB_PORT" \
     >"$WORK/torrus.stdout" 2>&1 &
   TORRUS_PID=$!
   disown "$TORRUS_PID" 2>/dev/null || true
@@ -70,10 +75,11 @@ start_alt_torrus() {
   shift
   env \
     TORRUS_SSH_KNOWN_HOSTS="$WORK/alt-$port-known_hosts" \
+    TORRUS_AUDIT_DB="$WORK/alt-$port-audit.db" \
     TORRUS_ALLOW_PRIVATE_HOSTS=true \
     TORRUS_SESSIONS_FILE="$WORK/alt-$port-sessions.json" \
     "$@" \
-    "$RUST_DIR/target/debug/torrus" serve --no-browser --host 127.0.0.1 --port "$port" \
+    "$TORRUS_BIN" serve --no-browser --host 127.0.0.1 --port "$port" \
     >"$WORK/alt-$port.stdout" 2>&1 &
   ALT_PID=$!
   disown "$ALT_PID" 2>/dev/null || true
@@ -252,6 +258,37 @@ start_mock "$SSH_PORT_B" "$ROOT"
 node "$RUST_DIR/scripts/sftp-smoke.mjs" "http://127.0.0.1:$WEB_PORT" "$SSH_PORT_B"
 stop_mock "$SSH_PORT_B"
 
+echo "== admin console with trusted auth =="
+ROOT="$(prepare_root)"
+start_mock "$SSH_PORT_A" "$ROOT"
+PREV_BIN="$TORRUS_BIN"
+TORRUS_BIN="$ADMIN_BIN"
+start_alt_torrus "$ADMIN_PORT" \
+  TORRUS_TRUSTED_AUTH_PROXIES=127.0.0.1/32 \
+  TORRUS_ADMIN_USERS=alice
+TORRUS_BIN="$PREV_BIN"
+node "$RUST_DIR/scripts/sftp-smoke.mjs" "http://127.0.0.1:$ADMIN_PORT" "$SSH_PORT_A"
+node "$RUST_DIR/scripts/admin-smoke.mjs" "http://127.0.0.1:$ADMIN_PORT" "$SSH_PORT_A"
+stop_pid "$ALT_PID"
+ALT_PID=""
+stop_mock "$SSH_PORT_A"
+
+assert_torrus() {
+  if ! kill -0 "$TORRUS_PID" 2>/dev/null; then
+    echo "main torrus exited before $1" >&2
+    cat "$WORK/torrus.stdout" >&2 || true
+    cat "$WORK/torrus.log" >&2 || true
+    exit 1
+  fi
+  if ! curl -fsS "http://127.0.0.1:$WEB_PORT/healthz" >/dev/null 2>&1; then
+    echo "main torrus unhealthy before $1" >&2
+    cat "$WORK/torrus.stdout" >&2 || true
+    cat "$WORK/torrus.log" >&2 || true
+    exit 1
+  fi
+}
+
+assert_torrus "fault injection"
 echo "== fault injection =="
 ROOT="$(prepare_root)"
 start_mock_env "$SSH_PORT_A" "$ROOT" TORRUS_MOCK_FAIL_READ=1 TORRUS_MOCK_FAIL_WRITE=1 TORRUS_MOCK_FAIL_MKDIR=1 TORRUS_MOCK_FAIL_REMOVE=1 TORRUS_MOCK_FAIL_RENAME=1 TORRUS_MOCK_FAIL_SETSTAT=1
@@ -283,7 +320,7 @@ TORRUS_MAX_SSH_SESSIONS=1 TORRUS_MAX_SESSIONS_PER_SID=1 \
 TORRUS_SSH_KNOWN_HOSTS="$WORK/limit-known_hosts" \
 TORRUS_ALLOW_PRIVATE_HOSTS=true \
 TORRUS_SESSIONS_FILE="$WORK/limit-sessions.json" \
-"$RUST_DIR/target/debug/torrus" serve --no-browser --host 127.0.0.1 --port "$LIMIT_PORT" \
+"$TORRUS_BIN" serve --no-browser --host 127.0.0.1 --port "$LIMIT_PORT" \
   >"$WORK/limit.stdout" 2>&1 &
 LIMIT_PID=$!
 for _ in $(seq 1 80); do
@@ -308,6 +345,22 @@ stop_mock "$SSH_PORT_A"
 
 start_mock_env "$SSH_PORT_A" "$ROOT" TORRUS_MOCK_FAIL_OPEN=1
 node "$RUST_DIR/scripts/fault-smoke.mjs" "http://127.0.0.1:$WEB_PORT" "$SSH_PORT_A" sftp-open
+stop_mock "$SSH_PORT_A"
+
+start_mock_env "$SSH_PORT_A" "$ROOT" TORRUS_MOCK_CLOSE_SFTP=1
+node "$RUST_DIR/scripts/fault-smoke.mjs" "http://127.0.0.1:$WEB_PORT" "$SSH_PORT_A" sftp-handshake
+stop_mock "$SSH_PORT_A"
+
+start_mock_env "$SSH_PORT_A" "$ROOT" TORRUS_MOCK_FAIL_REALPATH=1
+node "$RUST_DIR/scripts/fault-smoke.mjs" "http://127.0.0.1:$WEB_PORT" "$SSH_PORT_A" sftp-realpath
+stop_mock "$SSH_PORT_A"
+
+start_mock_env "$SSH_PORT_A" "$ROOT" TORRUS_MOCK_FAIL_CHANNEL_OPEN_AFTER=0
+node "$RUST_DIR/scripts/fault-smoke.mjs" "http://127.0.0.1:$WEB_PORT" "$SSH_PORT_A" channel-open
+stop_mock "$SSH_PORT_A"
+
+start_mock_env "$SSH_PORT_A" "$ROOT" TORRUS_MOCK_FAIL_CHANNEL_OPEN_AFTER=2
+node "$RUST_DIR/scripts/fault-smoke.mjs" "http://127.0.0.1:$WEB_PORT" "$SSH_PORT_A" sftp-channel-open
 stop_mock "$SSH_PORT_A"
 
 start_mock_env "$SSH_PORT_A" "$ROOT" TORRUS_MOCK_FAIL_STAT=1
@@ -679,7 +732,7 @@ TLS_PORT=$((WEB_PORT + 50))
 TORRUS_SSH_KNOWN_HOSTS="$WORK/tls-known_hosts" \
 TORRUS_ALLOW_PRIVATE_HOSTS=true \
 TORRUS_SESSIONS_FILE="$WORK/tls-sessions.json" \
-"$RUST_DIR/target/debug/torrus" serve --no-browser --host 127.0.0.1 --port "$TLS_PORT" \
+"$TORRUS_BIN" serve --no-browser --host 127.0.0.1 --port "$TLS_PORT" \
   --ssl-keyfile "$WORK/tls.key" --ssl-certfile "$WORK/tls.crt" \
   >"$WORK/tls.stdout" 2>&1 &
 TLS_PID=$!
@@ -702,7 +755,7 @@ PATH="$WORK/bin:$PATH" \
 TORRUS_SSH_KNOWN_HOSTS="$WORK/browser-known_hosts" \
 TORRUS_ALLOW_PRIVATE_HOSTS=true \
 TORRUS_SESSIONS_FILE="$WORK/browser-sessions.json" \
-"$RUST_DIR/target/debug/torrus" serve --host 127.0.0.1 --port "$BROWSER_PORT" \
+"$TORRUS_BIN" serve --host 127.0.0.1 --port "$BROWSER_PORT" \
   >"$WORK/browser.stdout" 2>&1 &
 BROWSER_PID=$!
 for _ in $(seq 1 80); do

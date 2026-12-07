@@ -3578,6 +3578,7 @@ name = "torrus"
 version = "0.3.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "async_zip",
  "axum",
  "axum-server",

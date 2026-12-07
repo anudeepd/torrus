@@ -66,44 +66,49 @@ async fn main() -> anyhow::Result<()> {
     match cli.command {
         Command::Serve(args) => {
             let mut config = Config::from_env();
-            config.apply_cli(
-                args.host,
-                args.port,
-                args.no_browser,
-                args.ssl_keyfile,
-                args.ssl_certfile,
-                args.log_file,
-            );
-            config.ldap_config = args.ldap_config;
-            if !args.trusted_auth_proxies.is_empty() {
-                config.trusted_auth_proxies = args.trusted_auth_proxies;
-            }
-            if let Some(header) = args.user_header {
-                config.auth_user_header = header;
-            }
-            if args.require_auth {
-                config.require_auth = true;
-            }
-            #[cfg(not(feature = "ldap"))]
-            if config.ldap_config.is_some() {
-                anyhow::bail!(
-                    "LDAP authentication is not built in. Rebuild with --features ldap, \
-                     or unset --ldap-config / TORRUS_LDAP_CONFIG to continue."
-                );
-            }
-            #[cfg(not(feature = "ldap"))]
-            if !config.trusted_auth_proxies.is_empty() || config.require_auth {
-                anyhow::bail!(
-                    "Trusted-proxy authentication is not built in. Rebuild with \
-                     --features ldap, or unset --trusted-auth-proxy / \
-                     TORRUS_TRUSTED_AUTH_PROXIES and --require-auth to continue."
-                );
-            }
+            apply_serve_args(&mut config, args)?;
             let log_file = config.log_file.clone();
             let _log_guard = init_logging(log_file.as_deref())?;
             torrus::run(config).await
         }
     }
+}
+
+fn apply_serve_args(config: &mut Config, args: ServeArgs) -> anyhow::Result<()> {
+    config.apply_cli(
+        args.host,
+        args.port,
+        args.no_browser,
+        args.ssl_keyfile,
+        args.ssl_certfile,
+        args.log_file,
+    );
+    config.ldap_config = args.ldap_config;
+    if !args.trusted_auth_proxies.is_empty() {
+        config.trusted_auth_proxies = args.trusted_auth_proxies;
+    }
+    if let Some(header) = args.user_header {
+        config.auth_user_header = header;
+    }
+    if args.require_auth {
+        config.require_auth = true;
+    }
+    #[cfg(not(feature = "ldap"))]
+    if config.ldap_config.is_some() {
+        anyhow::bail!(
+            "LDAP authentication is not built in. Rebuild with --features ldap, \
+             or unset --ldap-config / TORRUS_LDAP_CONFIG to continue."
+        );
+    }
+    #[cfg(not(feature = "ldap"))]
+    if !config.trusted_auth_proxies.is_empty() || config.require_auth {
+        anyhow::bail!(
+            "Trusted-proxy authentication is not built in. Rebuild with \
+             --features ldap, or unset --trusted-auth-proxy / \
+             TORRUS_TRUSTED_AUTH_PROXIES and --require-auth to continue."
+        );
+    }
+    Ok(())
 }
 
 fn init_logging(

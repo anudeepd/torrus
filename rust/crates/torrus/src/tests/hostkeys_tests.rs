@@ -241,3 +241,34 @@ fn known_fingerprints_lists_non_revoked_entries() {
     assert_eq!(fingerprints.len(), 1);
     assert!(fingerprints.iter().next().unwrap().contains("ssh-ed25519"));
 }
+
+#[tokio::test]
+async fn relative_known_hosts_paths_use_the_current_directory() {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let name = format!("known_hosts_test_{}_{}", std::process::id(), stamp);
+    let path = std::path::PathBuf::from(&name);
+    let store = HostKeyStore::new(path.clone(), false);
+    store
+        .record("example.test", 22, "ssh-ed25519", "AAAA")
+        .await
+        .unwrap();
+    assert!(path.exists());
+    std::fs::remove_file(path).unwrap();
+}
+
+#[tokio::test]
+async fn record_reports_parent_creation_failures() {
+    let dir = tempfile::tempdir().unwrap();
+    let parent = dir.path().join("blocked");
+    std::fs::write(&parent, b"file").unwrap();
+    let store = HostKeyStore::new(parent.join("known_hosts"), false);
+    assert!(
+        store
+            .record("example.test", 22, "ssh-ed25519", "AAAA")
+            .await
+            .is_err()
+    );
+}

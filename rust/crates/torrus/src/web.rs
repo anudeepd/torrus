@@ -1,8 +1,8 @@
 //! HTTP surface, static shell, and Socket.IO event handlers.
 
-#[cfg(feature = "ldap")]
-use std::collections::BTreeSet;
 use std::collections::HashMap;
+#[cfg(feature = "ldap")]
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -32,6 +32,8 @@ use zeroize::Zeroizing;
 use crate::admin::{AdminState, PolicyError, policy_error};
 use crate::config::Config;
 use crate::error::{SftpError, SshFailure};
+#[cfg(feature = "ldap")]
+use crate::session::SessionInfo;
 use crate::session::{ConnectRequest, SessionKey, SessionManager, parse_key};
 use crate::sftp::{SftpManager, SftpTab, attachment_disposition};
 use crate::upload::UploadStore;
@@ -298,9 +300,10 @@ async fn admin_csrf(
         "expires_in": expires_in,
     }))
     .into_response();
-    if let Ok(value) = HeaderValue::from_str(&cookie) {
-        response.headers_mut().insert(header::SET_COOKIE, value);
-    }
+    response.headers_mut().insert(
+        header::SET_COOKIE,
+        HeaderValue::from_str(&cookie).expect("admin cookie is valid"),
+    );
     response
 }
 
@@ -341,17 +344,36 @@ async fn admin_users(
         Err(PolicyError::Unavailable(_)) => Vec::new(),
         Err(error) => return policy_response(&error),
     };
-    let sessions = state.sessions.list();
     let disabled = admin.disabled_users();
+    let items = user_rows(
+        allowed,
+        &state.sessions.list(),
+        &disabled,
+        admin.admin_usernames(),
+    );
+    Json(json!({
+        "items": items,
+        "observed_at": crate::admin::unix_now(),
+    }))
+    .into_response()
+}
+
+#[cfg(feature = "ldap")]
+fn user_rows(
+    allowed: Vec<String>,
+    sessions: &[SessionInfo],
+    disabled: &HashSet<String>,
+    admins: &[String],
+) -> Vec<Value> {
     let mut usernames: BTreeSet<String> = allowed.into_iter().collect();
-    for session in &sessions {
+    for session in sessions {
         if !session.owner_ldap_username.is_empty() {
             usernames.insert(session.owner_ldap_username.clone());
         }
     }
     usernames.extend(disabled.iter().cloned());
-    usernames.extend(admin.admin_usernames().iter().cloned());
-    let items: Vec<Value> = usernames
+    usernames.extend(admins.iter().cloned());
+    usernames
         .into_iter()
         .map(|username| {
             let active_sessions = sessions
@@ -369,37 +391,18 @@ async fn admin_users(
                 "policy_state": policy_state,
             })
         })
-        .collect();
-    Json(json!({
-        "items": items,
-        "observed_at": crate::admin::unix_now(),
-    }))
-    .into_response()
+        .collect()
 }
 
 #[cfg(feature = "ldap")]
-async fn admin_sessions(
-    State(state): State<AppState>,
-    Extension(admin): Extension<AdminState>,
-    user: Option<Extension<AuthUser>>,
-    Query(params): Query<HashMap<String, String>>,
-) -> Response {
-    if let Err(response) = admin_actor(&admin, user.as_ref().map(|Extension(user)| user)) {
-        return response;
-    }
-    let limit = params
-        .get("limit")
-        .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(100)
-        .clamp(1, 100);
-    let cursor = params
-        .get("cursor")
-        .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(0);
-    let mut sessions = state.sessions.list();
+fn session_page(
+    mut sessions: Vec<SessionInfo>,
+    limit: usize,
+    cursor: usize,
+) -> (Vec<Value>, Option<String>, usize) {
     sessions.sort_by_key(|session| std::cmp::Reverse(session.created_at));
     let total = sessions.len();
-    let page: Vec<Value> = sessions
+    let page = sessions
         .iter()
         .skip(cursor)
         .take(limit)
@@ -422,6 +425,29 @@ async fn admin_sessions(
     } else {
         None
     };
+    (page, next_cursor, total)
+}
+
+#[cfg(feature = "ldap")]
+async fn admin_sessions(
+    State(state): State<AppState>,
+    Extension(admin): Extension<AdminState>,
+    user: Option<Extension<AuthUser>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    if let Err(response) = admin_actor(&admin, user.as_ref().map(|Extension(user)| user)) {
+        return response;
+    }
+    let limit = params
+        .get("limit")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(100)
+        .clamp(1, 100);
+    let cursor = params
+        .get("cursor")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(0);
+    let (page, next_cursor, total) = session_page(state.sessions.list(), limit, cursor);
     Json(json!({
         "items": page,
         "next_cursor": next_cursor,
@@ -432,18 +458,68 @@ async fn admin_sessions(
 }
 
 #[cfg(feature = "ldap")]
-fn session_target(state: &AppState, stream_id: &str) -> Option<(SessionKey, u64)> {
-    state
-        .sessions
-        .list()
-        .into_iter()
+fn session_target(sessions: &[SessionInfo], stream_id: &str) -> Option<(SessionKey, u64)> {
+    sessions
+        .iter()
         .find(|session| session.stream_id == stream_id)
         .map(|session| {
             (
-                SessionKey::new(session.session_id, session.tab_id),
+                SessionKey::new(session.session_id.clone(), session.tab_id.clone()),
                 session.generation,
             )
         })
+}
+
+#[cfg(feature = "ldap")]
+fn admin_session_request(
+    state: &AppState,
+    admin: &AdminState,
+    user: Option<&AuthUser>,
+    headers: &HeaderMap,
+    session_instance_id: &str,
+    body: &Value,
+) -> Result<(SessionKey, u64), Response> {
+    admin_mutation(admin, user, headers)?;
+    admin_session_body(&state.sessions.list(), session_instance_id, body)
+}
+
+#[cfg(feature = "ldap")]
+fn admin_session_body(
+    sessions: &[SessionInfo],
+    session_instance_id: &str,
+    body: &Value,
+) -> Result<(SessionKey, u64), Response> {
+    let Some(generation) = body.get("generation").and_then(Value::as_u64) else {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "generation is required.",
+        ));
+    };
+    let Some((key, actual_generation)) = session_target(sessions, session_instance_id) else {
+        return Err(api_error(
+            StatusCode::NOT_FOUND,
+            "session_not_found",
+            "Session not found.",
+        ));
+    };
+    if actual_generation != generation {
+        return Err(api_error(
+            StatusCode::CONFLICT,
+            "generation_mismatch",
+            "The session changed; refresh the admin console.",
+        ));
+    }
+    Ok((key, generation))
+}
+
+#[cfg(feature = "ldap")]
+fn interrupt_status(result: crate::session::InterruptResult) -> (&'static str, bool) {
+    match result {
+        crate::session::InterruptResult::Sent => ("sent", true),
+        crate::session::InterruptResult::Queued => ("queued", true),
+        crate::session::InterruptResult::Unknown => ("unknown", false),
+    }
 }
 
 #[cfg(feature = "ldap")]
@@ -455,40 +531,20 @@ async fn admin_interrupt(
     Path(session_instance_id): Path<String>,
     Json(body): Json<Value>,
 ) -> Response {
-    if let Err(response) =
-        admin_mutation(&admin, user.as_ref().map(|Extension(user)| user), &headers)
-    {
-        return response;
-    }
-    let Some(generation) = body.get("generation").and_then(Value::as_u64) else {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request",
-            "generation is required.",
-        );
+    let (key, generation) = match admin_session_request(
+        &state,
+        &admin,
+        user.as_ref().map(|Extension(user)| user),
+        &headers,
+        &session_instance_id,
+        &body,
+    ) {
+        Ok(value) => value,
+        Err(response) => return response,
     };
-    let Some((key, actual_generation)) = session_target(&state, &session_instance_id) else {
-        return api_error(
-            StatusCode::NOT_FOUND,
-            "session_not_found",
-            "Session not found.",
-        );
-    };
-    if actual_generation != generation {
-        return api_error(
-            StatusCode::CONFLICT,
-            "generation_mismatch",
-            "The session changed; refresh the admin console.",
-        );
-    }
-    let result = state.sessions.interrupt(&key).await;
-    let status = match result {
-        crate::session::InterruptResult::Sent => "sent",
-        crate::session::InterruptResult::Queued => "queued",
-        crate::session::InterruptResult::Unknown => "unknown",
-    };
+    let (status, ok) = interrupt_status(state.sessions.interrupt(&key).await);
     let payload = json!({
-        "ok": status != "unknown",
+        "ok": ok,
         "status": status,
         "generation": generation,
     });
@@ -505,32 +561,17 @@ async fn admin_kick(
     Path(session_instance_id): Path<String>,
     Json(body): Json<Value>,
 ) -> Response {
-    if let Err(response) =
-        admin_mutation(&admin, user.as_ref().map(|Extension(user)| user), &headers)
-    {
-        return response;
-    }
-    let Some(generation) = body.get("generation").and_then(Value::as_u64) else {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request",
-            "generation is required.",
-        );
+    let (key, generation) = match admin_session_request(
+        &state,
+        &admin,
+        user.as_ref().map(|Extension(user)| user),
+        &headers,
+        &session_instance_id,
+        &body,
+    ) {
+        Ok(value) => value,
+        Err(response) => return response,
     };
-    let Some((key, actual_generation)) = session_target(&state, &session_instance_id) else {
-        return api_error(
-            StatusCode::NOT_FOUND,
-            "session_not_found",
-            "Session not found.",
-        );
-    };
-    if actual_generation != generation {
-        return api_error(
-            StatusCode::CONFLICT,
-            "generation_mismatch",
-            "The session changed; refresh the admin console.",
-        );
-    }
     state
         .sessions
         .close_session(&key, "Closed by an administrator.")
@@ -627,6 +668,26 @@ async fn admin_enable_user(
 }
 
 #[cfg(feature = "ldap")]
+fn matching_session_keys(sessions: &[SessionInfo], username: &str) -> Vec<SessionKey> {
+    sessions
+        .iter()
+        .filter(|session| session.owner_ldap_username.eq_ignore_ascii_case(username))
+        .map(|session| SessionKey::new(session.session_id.clone(), session.tab_id.clone()))
+        .collect()
+}
+
+#[cfg(feature = "ldap")]
+async fn close_user_sessions(state: &AppState, keys: &[SessionKey]) -> u64 {
+    for key in keys {
+        state
+            .sessions
+            .close_session(key, "Account disabled by an administrator.")
+            .await;
+    }
+    keys.len() as u64
+}
+
+#[cfg(feature = "ldap")]
 async fn admin_disable_user(
     State(state): State<AppState>,
     Extension(admin): Extension<AdminState>,
@@ -661,22 +722,11 @@ async fn admin_disable_user(
         Err(error) => return policy_response(&error),
     };
     let revoked = admin.revoke_user(&username);
-    let mut closed = 0_u64;
-    for session in state.sessions.list() {
-        if session.owner_ldap_username.eq_ignore_ascii_case(&username) {
-            let key = SessionKey::new(session.session_id, session.tab_id);
-            state
-                .sessions
-                .close_session(&key, "Account disabled by an administrator.")
-                .await;
-            closed += 1;
-        }
-    }
+    let keys = matching_session_keys(&state.sessions.list(), &username);
+    let closed = close_user_sessions(&state, &keys).await;
     let mut payload = policy_payload(&mutation, "disabled");
-    if let Some(object) = payload.as_object_mut() {
-        object.insert("revoked_cookies".to_string(), json!(revoked));
-        object.insert("closed_tabs".to_string(), json!(closed));
-    }
+    payload["revoked_cookies"] = json!(revoked);
+    payload["closed_tabs"] = json!(closed);
     admin.publish("policy", payload.clone());
     Json(payload).into_response()
 }
@@ -1315,21 +1365,29 @@ async fn api_interrupt(
     Json(json!({"status": format!("{result:?}").to_lowercase()})).into_response()
 }
 
+fn api_session(
+    state: &AppState,
+    headers: &HeaderMap,
+    session_id: &str,
+    tab_id: &str,
+) -> Result<Arc<crate::session::Session>, Response> {
+    api_authorized(state, headers)?;
+    let key = api_session_key(session_id, tab_id)?;
+    state
+        .sessions
+        .get(&key)
+        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "not_found", "Session not found."))
+}
+
 async fn api_output(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path((session_id, tab_id)): Path<(String, String)>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    if let Err(response) = api_authorized(&state, &headers) {
-        return response;
-    }
-    let key = match api_session_key(&session_id, &tab_id) {
-        Ok(key) => key,
+    let session = match api_session(&state, &headers, &session_id, &tab_id) {
+        Ok(session) => session,
         Err(response) => return response,
-    };
-    let Some(session) = state.sessions.get(&key) else {
-        return api_error(StatusCode::NOT_FOUND, "not_found", "Session not found.");
     };
     let offset = params
         .get("offset")
@@ -1353,15 +1411,9 @@ async fn api_capture(
     headers: HeaderMap,
     Path((session_id, tab_id)): Path<(String, String)>,
 ) -> Response {
-    if let Err(response) = api_authorized(&state, &headers) {
-        return response;
-    }
-    let key = match api_session_key(&session_id, &tab_id) {
-        Ok(key) => key,
+    let session = match api_session(&state, &headers, &session_id, &tab_id) {
+        Ok(session) => session,
         Err(response) => return response,
-    };
-    let Some(session) = state.sessions.get(&key) else {
-        return api_error(StatusCode::NOT_FOUND, "not_found", "Session not found.");
     };
     match session.capture_snapshot() {
         Some(snapshot) => Json(snapshot).into_response(),
@@ -1379,15 +1431,9 @@ async fn api_wait(
     Path((session_id, tab_id)): Path<(String, String)>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    if let Err(response) = api_authorized(&state, &headers) {
-        return response;
-    }
-    let key = match api_session_key(&session_id, &tab_id) {
-        Ok(key) => key,
+    let session = match api_session(&state, &headers, &session_id, &tab_id) {
+        Ok(session) => session,
         Err(response) => return response,
-    };
-    let Some(session) = state.sessions.get(&key) else {
-        return api_error(StatusCode::NOT_FOUND, "not_found", "Session not found.");
     };
     let timeout_ms = params
         .get("timeout_ms")
@@ -1416,8 +1462,7 @@ async fn serve_fallback(uri: Uri, Extension(nonce): Extension<CspNonce>) -> Resp
         let mut response = Response::new(Body::from(Bytes::copy_from_slice(contents)));
         response.headers_mut().insert(
             header::CONTENT_TYPE,
-            HeaderValue::from_str(mime.as_ref())
-                .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
+            HeaderValue::from_str(mime.as_ref()).expect("MIME types are valid header values"),
         );
         let cache = if path.starts_with("assets/") {
             HASHED_ASSET_CACHE_CONTROL

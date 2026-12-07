@@ -58,7 +58,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         crate::trusted_auth::TrustedAuthState::from_config(&config)?
     };
     #[cfg(feature = "ldap")]
-    let admin_state = Some(crate::admin::AdminState::new(&config, ldap_auth.clone()));
+    let admin_state = crate::admin::AdminState::new(&config, ldap_auth.clone());
     #[cfg(feature = "ldap")]
     let audit = crate::audit::AuditStore::open(None)?;
     let config = Arc::new(config);
@@ -101,11 +101,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
 
     let app = web::router(state, io_layer);
     #[cfg(feature = "ldap")]
-    let app = if let Some(admin) = admin_state {
-        app.layer(axum::Extension(admin))
-    } else {
-        app
-    };
+    let app = app.layer(axum::Extension(admin_state));
     #[cfg(feature = "ldap")]
     let app = if let Some(trusted) = trusted_auth {
         app.layer(axum::middleware::from_fn_with_state(

@@ -47,13 +47,16 @@ jobs:
           eval "$(cargo +nightly llvm-cov show-env --sh)"
           export RUSTC_BOOTSTRAP=1
           export RUSTFLAGS="-Z coverage-options=branch"
-          cargo +nightly test --all-targets
+          cargo +nightly test --lib --bins --tests
+          cargo +nightly build
+          cargo +nightly build --features ldap
+          cp target/debug/torrus target/debug/torrus-ldap
           cargo +nightly build
           cargo +nightly build -p torrus --example mock_ssh
           bash scripts/e2e.sh
           # The release binary compiles the embedded LDAP middleware. Cover that
           # build too, or Sonar counts every feature-gated file as uncovered.
-          cargo +nightly test --features ldap --all-targets
+          cargo +nightly test --features ldap --lib --bins --tests
           mkdir -p ../coverage
           cargo +nightly llvm-cov report --lcov --ignore-filename-regex 'src/tests/' --output-path ../coverage/rust-lcov.info
 

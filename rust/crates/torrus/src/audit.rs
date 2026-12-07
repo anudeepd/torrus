@@ -184,7 +184,7 @@ impl AuditStore {
                     0x7f | 0x08 => {
                         tab.buffer.pop();
                     }
-                    byte if byte >= 0x20 && byte != 0x7f && tab.buffer.len() < MAX_INPUT_BUFFER => {
+                    byte if byte >= 0x20 && tab.buffer.len() < MAX_INPUT_BUFFER => {
                         tab.buffer.push(byte);
                     }
                     _ => {}

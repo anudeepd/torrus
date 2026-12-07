@@ -171,7 +171,10 @@ cargo llvm-cov clean --workspace
 eval "$(cargo llvm-cov show-env --sh)"
 export RUSTC_BOOTSTRAP=1
 export RUSTFLAGS="-Z coverage-options=branch"
-cargo test --all-targets
+cargo test --lib --bins --tests
+cargo build
+cargo build --features ldap
+cp target/debug/torrus target/debug/torrus-ldap
 cargo build
 cargo build -p torrus --example mock_ssh
 bash scripts/e2e.sh

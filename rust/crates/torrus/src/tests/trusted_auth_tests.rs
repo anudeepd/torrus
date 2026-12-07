@@ -138,3 +138,13 @@ fn config_validation_rejects_bad_sources_and_headers() {
     assert!(!valid_username("bad\nname"));
     assert!(!valid_username(&"x".repeat(129)));
 }
+
+#[test]
+fn public_paths_are_exact_or_versioned() {
+    assert!(is_public("/healthz"));
+    assert!(is_public("/metrics"));
+    assert!(is_public("/api/v1"));
+    assert!(is_public("/api/v1/sessions"));
+    assert!(!is_public("/"));
+    assert!(!is_public("/api/v2"));
+}

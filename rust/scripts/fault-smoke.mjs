@@ -118,6 +118,38 @@ const main = async () => {
     }
     disconnect()
     console.log(`fault ${mode} ok`)
+  } else if (mode === 'channel-open') {
+    const result = await connect()
+    if (result.ok) throw new Error(`expected ${mode} failure, got success`)
+    disconnect()
+    console.log(`fault ${mode} ok`)
+  } else if (mode === 'sftp-handshake') {
+    const result = await connect()
+    if (!result.ok) throw new Error(`connect failed: ${JSON.stringify(result)}`)
+    const open = await openSftp()
+    if (open.ok !== false) {
+      throw new Error(`expected sftp handshake failure, got ${JSON.stringify(open)}`)
+    }
+    disconnect()
+    console.log('fault sftp-handshake ok')
+  } else if (mode === 'sftp-realpath') {
+    const result = await connect()
+    if (!result.ok) throw new Error(`connect failed: ${JSON.stringify(result)}`)
+    const open = await openSftp()
+    if (open.ok !== true) {
+      throw new Error(`expected realpath fallback, got ${JSON.stringify(open)}`)
+    }
+    disconnect()
+    console.log('fault sftp-realpath ok')
+  } else if (mode === 'sftp-channel-open') {
+    const result = await connect()
+    if (!result.ok) throw new Error(`connect failed: ${JSON.stringify(result)}`)
+    const open = await openSftp()
+    if (open.ok !== false) {
+      throw new Error(`expected sftp channel-open failure, got ${JSON.stringify(open)}`)
+    }
+    disconnect()
+    console.log('fault sftp-channel-open ok')
   } else if (mode === 'tmux' || mode === 'no-probe') {
     const result = await connect()
     if (!result.ok) throw new Error(`connect failed: ${JSON.stringify(result)}`)

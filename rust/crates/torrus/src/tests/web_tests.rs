@@ -1045,4 +1045,943 @@ proxy:
         assert_eq!(value["items"], json!([]));
         assert_eq!(value["total"], 0);
     }
+
+    fn fixture_with_yaml(yaml: &str) -> (tempfile::TempDir, AdminState, AppState) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ldapgate.yaml");
+        std::fs::write(&path, yaml).unwrap();
+        let ldap = ldapgate::Config::from_path(&path).unwrap();
+        let auth = ldapgate::AuthState::from_config(ldap).unwrap();
+        let (state, _state_dir) = test_state();
+        let config = Config {
+            ldap_config: Some(path),
+            admin_users: vec!["alice".to_string()],
+            ..(*state.config).clone()
+        };
+        let admin = AdminState::new(&config, Some(auth));
+        (dir, admin, state)
+    }
+
+    fn fixture_without_policy_path() -> (tempfile::TempDir, AdminState, AppState) {
+        let dir = tempfile::tempdir().unwrap();
+        let ldap = ldapgate::Config::from_yaml(YAML).unwrap();
+        let auth = ldapgate::AuthState::from_config(ldap).unwrap();
+        let (state, _state_dir) = test_state();
+        let config = Config {
+            ldap_config: None,
+            admin_users: vec!["alice".to_string()],
+            ..(*state.config).clone()
+        };
+        let admin = AdminState::new(&config, Some(auth));
+        (dir, admin, state)
+    }
+
+    fn csrf_headers(admin: &AdminState, actor: &str) -> HeaderMap {
+        let (token, _) = admin.csrf_issue(actor);
+        let mut headers = HeaderMap::new();
+        headers.insert("x-torrus-csrf", HeaderValue::from_str(&token).unwrap());
+        headers
+    }
+
+    async fn response_json(response: Response) -> Value {
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn admin_csrf_rejects_missing_and_non_admin_users() {
+        let (_dir, admin, _state) = fixture();
+        let missing = super::super::admin_csrf(Extension(admin.clone()), None).await;
+        assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
+        let outsider =
+            super::super::admin_csrf(Extension(admin), Some(Extension(auth_user("bob")))).await;
+        assert_eq!(outsider.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn admin_csrf_sets_secure_cookie_when_configured() {
+        let yaml = YAML.replace("secure_cookies: false", "secure_cookies: true");
+        let (_dir, admin, _state) = fixture_with_yaml(&yaml);
+        let response =
+            super::super::admin_csrf(Extension(admin), Some(Extension(auth_user("alice")))).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let cookie = response.headers()[header::SET_COOKIE].to_str().unwrap();
+        assert!(cookie.contains("Secure"));
+    }
+
+    #[tokio::test]
+    async fn admin_policy_and_users_report_invalid_policy() {
+        let yaml = r#"
+ldap:
+  url: ldaps://ldap.example.com:636
+  base_dn: dc=example,dc=com
+  user_filter: "(uid={username})"
+  group_dn: CN=app,DC=example,DC=com
+proxy:
+  secret_key: "p8Kq2vN7xR4mT9wY6cJ3hF5sD1aL0zB8"
+"#;
+        let (_dir, admin, state) = fixture_with_yaml(yaml);
+        let policy = super::super::admin_policy(
+            Extension(admin.clone()),
+            Some(Extension(auth_user("alice"))),
+        )
+        .await;
+        assert_eq!(policy.status(), StatusCode::BAD_REQUEST);
+        let users = super::super::admin_users(
+            State(state),
+            Extension(admin),
+            Some(Extension(auth_user("alice"))),
+        )
+        .await;
+        assert_eq!(users.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn admin_users_marks_disabled_users() {
+        let (_dir, admin, state) = fixture();
+        let fingerprint = admin.policy_snapshot().unwrap().fingerprint;
+        admin
+            .policy_mutate("bob", false, Some(&fingerprint))
+            .unwrap();
+        let response = super::super::admin_users(
+            State(state),
+            Extension(admin),
+            Some(Extension(auth_user("alice"))),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let value = response_json(response).await;
+        let bob = value["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["username"] == "bob")
+            .unwrap();
+        assert_eq!(bob["policy_state"], "disabled");
+    }
+
+    #[tokio::test]
+    async fn admin_sessions_handles_bad_pagination() {
+        let (_dir, admin, state) = fixture();
+        let mut params = HashMap::new();
+        params.insert("limit".to_string(), "not-a-number".to_string());
+        params.insert("cursor".to_string(), "not-a-number".to_string());
+        let response = super::super::admin_sessions(
+            State(state),
+            Extension(admin),
+            Some(Extension(auth_user("alice"))),
+            Query(params),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let value = response_json(response).await;
+        assert_eq!(value["items"], json!([]));
+        assert_eq!(value["next_cursor"], Value::Null);
+        assert_eq!(value["total"], 0);
+    }
+
+    #[tokio::test]
+    async fn admin_add_user_validates_and_reports_policy_errors() {
+        let (_dir, admin, _state) = fixture();
+        for username in [String::new(), "x".repeat(129), "bob\0".to_string()] {
+            let invalid = super::super::admin_add_user(
+                Extension(admin.clone()),
+                Some(Extension(auth_user("alice"))),
+                csrf_headers(&admin, "alice"),
+                Json(json!({"username": username})),
+            )
+            .await;
+            assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+        }
+
+        let (_dir, admin, _state) = fixture_without_policy_path();
+        let unavailable = super::super::admin_add_user(
+            Extension(admin.clone()),
+            Some(Extension(auth_user("alice"))),
+            csrf_headers(&admin, "alice"),
+            Json(json!({"username": "bob"})),
+        )
+        .await;
+        assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn admin_enable_and_disable_users_cover_success_and_errors() {
+        let (_dir, admin, state) = fixture();
+        let fingerprint = admin.policy_snapshot().unwrap().fingerprint;
+
+        let invalid = super::super::admin_enable_user(
+            Extension(admin.clone()),
+            Some(Extension(auth_user("alice"))),
+            csrf_headers(&admin, "alice"),
+            Path(" ".to_string()),
+            Json(json!({})),
+        )
+        .await;
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+
+        let enabled = super::super::admin_enable_user(
+            Extension(admin.clone()),
+            Some(Extension(auth_user("alice"))),
+            csrf_headers(&admin, "alice"),
+            Path("bob".to_string()),
+            Json(json!({"expected_fingerprint": fingerprint})),
+        )
+        .await;
+        assert_eq!(enabled.status(), StatusCode::OK);
+
+        let fingerprint = admin.policy_snapshot().unwrap().fingerprint;
+        let invalid = super::super::admin_disable_user(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Some(Extension(auth_user("alice"))),
+            csrf_headers(&admin, "alice"),
+            Path(" ".to_string()),
+            Json(json!({})),
+        )
+        .await;
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+
+        let protected = super::super::admin_disable_user(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Some(Extension(auth_user("alice"))),
+            csrf_headers(&admin, "alice"),
+            Path("alice".to_string()),
+            Json(json!({})),
+        )
+        .await;
+        assert_eq!(protected.status(), StatusCode::CONFLICT);
+
+        let disabled = super::super::admin_disable_user(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Some(Extension(auth_user("alice"))),
+            csrf_headers(&admin, "alice"),
+            Path("bob".to_string()),
+            Json(json!({"expected_fingerprint": fingerprint})),
+        )
+        .await;
+        assert_eq!(disabled.status(), StatusCode::OK);
+        let value = response_json(disabled).await;
+        assert_eq!(value["closed_tabs"], 0);
+
+        let stale = super::super::admin_disable_user(
+            State(state),
+            Extension(admin.clone()),
+            Some(Extension(auth_user("alice"))),
+            csrf_headers(&admin, "alice"),
+            Path("carol".to_string()),
+            Json(json!({"expected_fingerprint": "stale"})),
+        )
+        .await;
+        assert_eq!(stale.status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn admin_disable_user_without_auth_reports_unavailable() {
+        let (state, _dir) = test_state();
+        let config = Config {
+            ldap_config: None,
+            admin_users: vec!["alice".to_string()],
+            ..(*state.config).clone()
+        };
+        let admin = AdminState::new(&config, None);
+        let response = super::super::admin_disable_user(
+            State(state),
+            Extension(admin.clone()),
+            Some(Extension(auth_user("alice"))),
+            csrf_headers(&admin, "alice"),
+            Path("bob".to_string()),
+            Json(json!({})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn admin_interrupt_and_kick_validate_requests() {
+        let (_dir, admin, state) = fixture();
+        let headers = csrf_headers(&admin, "alice");
+
+        let missing = super::super::admin_interrupt(
+            State(state.clone()),
+            Extension(admin.clone()),
+            None,
+            HeaderMap::new(),
+            Path("missing".to_string()),
+            Json(json!({})),
+        )
+        .await;
+        assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
+
+        let forbidden = super::super::admin_interrupt(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Some(Extension(auth_user("alice"))),
+            HeaderMap::new(),
+            Path("missing".to_string()),
+            Json(json!({})),
+        )
+        .await;
+        assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+
+        let no_generation = super::super::admin_interrupt(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Some(Extension(auth_user("alice"))),
+            headers.clone(),
+            Path("missing".to_string()),
+            Json(json!({})),
+        )
+        .await;
+        assert_eq!(no_generation.status(), StatusCode::BAD_REQUEST);
+
+        let unknown = super::super::admin_interrupt(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Some(Extension(auth_user("alice"))),
+            headers.clone(),
+            Path("missing".to_string()),
+            Json(json!({"generation": 1})),
+        )
+        .await;
+        assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+
+        let missing = super::super::admin_kick(
+            State(state.clone()),
+            Extension(admin.clone()),
+            None,
+            HeaderMap::new(),
+            Path("missing".to_string()),
+            Json(json!({})),
+        )
+        .await;
+        assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
+
+        let forbidden = super::super::admin_kick(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Some(Extension(auth_user("alice"))),
+            HeaderMap::new(),
+            Path("missing".to_string()),
+            Json(json!({})),
+        )
+        .await;
+        assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+
+        let no_generation = super::super::admin_kick(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Some(Extension(auth_user("alice"))),
+            headers.clone(),
+            Path("missing".to_string()),
+            Json(json!({})),
+        )
+        .await;
+        assert_eq!(no_generation.status(), StatusCode::BAD_REQUEST);
+
+        let unknown = super::super::admin_kick(
+            State(state),
+            Extension(admin),
+            Some(Extension(auth_user("alice"))),
+            headers,
+            Path("missing".to_string()),
+            Json(json!({"generation": 1})),
+        )
+        .await;
+        assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn admin_activity_covers_filters_and_missing_audit() {
+        let (_dir, admin, state) = fixture();
+        let unauthorized = super::super::admin_activity(
+            State(state.clone()),
+            Extension(admin.clone()),
+            None,
+            Query(HashMap::new()),
+        )
+        .await;
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+
+        let empty = super::super::admin_activity(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Some(Extension(auth_user("alice"))),
+            Query(HashMap::new()),
+        )
+        .await;
+        assert_eq!(empty.status(), StatusCode::OK);
+        let value = response_json(empty).await;
+        assert_eq!(value["items"], json!([]));
+
+        let audit = crate::audit::AuditStore::open(Some(_dir.path().join("audit.db"))).unwrap();
+        let meta = crate::audit::TerminalMeta {
+            owner: "alice",
+            session_id: "session",
+            tab_id: "tab",
+            host: "db01",
+            port: 22,
+            username: "tester",
+        };
+        audit.observe_input(meta, b"ls -la\r", false);
+        audit.record_sftp(meta, "upload", "/data/report.txt", 42, "renamed");
+        let state = state.with_audit(audit);
+
+        let mut params = HashMap::new();
+        params.insert("username".to_string(), "alice".to_string());
+        params.insert("input".to_string(), "ls".to_string());
+        params.insert("since".to_string(), "2000-01-01T00:00:00.000Z".to_string());
+        params.insert("until".to_string(), "2999-01-01T00:00:00.000Z".to_string());
+        params.insert("host".to_string(), "db".to_string());
+        params.insert("kind".to_string(), "command".to_string());
+        params.insert("limit".to_string(), "not-a-number".to_string());
+        let response = super::super::admin_activity(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Some(Extension(auth_user("alice"))),
+            Query(params),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let value = response_json(response).await;
+        assert_eq!(value["items"].as_array().unwrap().len(), 1);
+        assert_eq!(value["items"][0]["kind"], "command");
+
+        let mut params = HashMap::new();
+        params.insert("kind".to_string(), "sftp_upload".to_string());
+        let response = super::super::admin_activity(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Some(Extension(auth_user("alice"))),
+            Query(params),
+        )
+        .await;
+        let value = response_json(response).await;
+        assert_eq!(value["items"].as_array().unwrap().len(), 1);
+        assert_eq!(value["items"][0]["kind"], "sftp_upload");
+
+        let mut params = HashMap::new();
+        params.insert("kind".to_string(), "sftp".to_string());
+        let response = super::super::admin_activity(
+            State(state),
+            Extension(admin),
+            Some(Extension(auth_user("alice"))),
+            Query(params),
+        )
+        .await;
+        let value = response_json(response).await;
+        assert_eq!(value["items"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn admin_retention_and_purge_cover_validation_and_success() {
+        let (_dir, admin, state) = fixture();
+        let unauthorized = super::super::admin_retention(
+            State(state.clone()),
+            Extension(admin.clone()),
+            None,
+            Query(HashMap::new()),
+        )
+        .await;
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+
+        let without_audit = super::super::admin_retention(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Some(Extension(auth_user("alice"))),
+            Query(HashMap::new()),
+        )
+        .await;
+        assert_eq!(without_audit.status(), StatusCode::OK);
+        let value = response_json(without_audit).await;
+        assert_eq!(value["cutoff_days"], 30);
+        assert_eq!(value["eligible_count"], 0);
+
+        let without_audit_purge = super::super::admin_purge(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Some(Extension(auth_user("alice"))),
+            csrf_headers(&admin, "alice"),
+            Json(json!({"older_than_days": 7, "confirmation": "PURGE"})),
+        )
+        .await;
+        assert_eq!(without_audit_purge.status(), StatusCode::OK);
+        let value = response_json(without_audit_purge).await;
+        assert_eq!(value["removed"], 0);
+
+        let path = _dir.path().join("audit.db");
+        let audit = crate::audit::AuditStore::open(Some(path.clone())).unwrap();
+        let meta = crate::audit::TerminalMeta {
+            owner: "alice",
+            session_id: "session",
+            tab_id: "tab",
+            host: "db01",
+            port: 22,
+            username: "tester",
+        };
+        audit.observe_input(meta, b"old\r", false);
+        audit.record_sftp(meta, "delete", "/data/old", 1, "");
+        {
+            let db = rusqlite::Connection::open(&path).unwrap();
+            db.execute(
+                "UPDATE terminal_input_events SET occurred_at = '2000-01-01T00:00:00.000Z'",
+                [],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE sftp_events SET occurred_at = '2000-01-01T00:00:00.000Z'",
+                [],
+            )
+            .unwrap();
+        }
+        audit.observe_input(meta, b"new\r", false);
+        let state = state.with_audit(audit);
+
+        let mut params = HashMap::new();
+        params.insert("older_than_days".to_string(), "4000".to_string());
+        let response = super::super::admin_retention(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Some(Extension(auth_user("alice"))),
+            Query(params),
+        )
+        .await;
+        let value = response_json(response).await;
+        assert_eq!(value["cutoff_days"], 3650);
+        assert_eq!(value["eligible_count"], 2);
+
+        let mut params = HashMap::new();
+        params.insert("older_than_days".to_string(), "1".to_string());
+        let response = super::super::admin_retention(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Some(Extension(auth_user("alice"))),
+            Query(params),
+        )
+        .await;
+        let value = response_json(response).await;
+        assert_eq!(value["cutoff_days"], 7);
+
+        let response = super::super::admin_purge(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Some(Extension(auth_user("alice"))),
+            csrf_headers(&admin, "alice"),
+            Json(json!({})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        let response = super::super::admin_purge(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Some(Extension(auth_user("alice"))),
+            csrf_headers(&admin, "alice"),
+            Json(json!({"older_than_days": 1, "confirmation": "PURGE"})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        let response = super::super::admin_purge(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Some(Extension(auth_user("alice"))),
+            csrf_headers(&admin, "alice"),
+            Json(json!({"older_than_days": 7, "confirmation": "NO"})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        let response = super::super::admin_purge(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Some(Extension(auth_user("alice"))),
+            csrf_headers(&admin, "alice"),
+            Json(json!({"older_than_days": 7, "confirmation": "PURGE"})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let value = response_json(response).await;
+        assert_eq!(value["removed"], 2);
+
+        let headers = csrf_headers(&admin, "alice");
+        let response = super::super::admin_purge(
+            State(state),
+            Extension(admin),
+            Some(Extension(auth_user("alice"))),
+            headers,
+            Json(json!({"older_than_days": 7, "confirmation": "PURGE"})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let value = response_json(response).await;
+        assert_eq!(value["removed"], 0);
+    }
+
+    #[tokio::test]
+    async fn admin_audit_failures_return_service_unavailable() {
+        let (_dir, admin, state) = fixture();
+        let path = _dir.path().join("audit.db");
+        let audit = crate::audit::AuditStore::open(Some(path.clone())).unwrap();
+        {
+            let db = rusqlite::Connection::open(&path).unwrap();
+            db.execute_batch("DROP TABLE terminal_input_events;")
+                .unwrap();
+        }
+        let state = state.with_audit(audit);
+
+        let response = super::super::admin_activity(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Some(Extension(auth_user("alice"))),
+            Query(HashMap::new()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let response = super::super::admin_retention(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Some(Extension(auth_user("alice"))),
+            Query(HashMap::new()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let headers = csrf_headers(&admin, "alice");
+        let response = super::super::admin_purge(
+            State(state),
+            Extension(admin),
+            Some(Extension(auth_user("alice"))),
+            headers,
+            Json(json!({"older_than_days": 7, "confirmation": "PURGE"})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn admin_user_and_session_endpoints_require_an_admin() {
+        let (_dir, admin, state) = fixture();
+        let users =
+            super::super::admin_users(State(state.clone()), Extension(admin.clone()), None).await;
+        assert_eq!(users.status(), StatusCode::UNAUTHORIZED);
+        let users = super::super::admin_users(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Some(Extension(auth_user("bob"))),
+        )
+        .await;
+        assert_eq!(users.status(), StatusCode::FORBIDDEN);
+        let sessions = super::super::admin_sessions(
+            State(state.clone()),
+            Extension(admin.clone()),
+            None,
+            Query(HashMap::new()),
+        )
+        .await;
+        assert_eq!(sessions.status(), StatusCode::UNAUTHORIZED);
+        let sessions = super::super::admin_sessions(
+            State(state),
+            Extension(admin),
+            Some(Extension(auth_user("bob"))),
+            Query(HashMap::new()),
+        )
+        .await;
+        assert_eq!(sessions.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn admin_mutations_require_admin_and_csrf() {
+        let (_dir, admin, state) = fixture();
+        let missing = super::super::admin_enable_user(
+            Extension(admin.clone()),
+            None,
+            HeaderMap::new(),
+            Path("bob".to_string()),
+            Json(json!({})),
+        )
+        .await;
+        assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
+        let forbidden = super::super::admin_enable_user(
+            Extension(admin.clone()),
+            Some(Extension(auth_user("alice"))),
+            HeaderMap::new(),
+            Path("bob".to_string()),
+            Json(json!({})),
+        )
+        .await;
+        assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+
+        let missing = super::super::admin_disable_user(
+            State(state.clone()),
+            Extension(admin.clone()),
+            None,
+            HeaderMap::new(),
+            Path("bob".to_string()),
+            Json(json!({})),
+        )
+        .await;
+        assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
+        let forbidden = super::super::admin_disable_user(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Some(Extension(auth_user("alice"))),
+            HeaderMap::new(),
+            Path("bob".to_string()),
+            Json(json!({})),
+        )
+        .await;
+        assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+
+        let missing = super::super::admin_purge(
+            State(state.clone()),
+            Extension(admin.clone()),
+            None,
+            HeaderMap::new(),
+            Json(json!({"older_than_days": 7, "confirmation": "PURGE"})),
+        )
+        .await;
+        assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
+        let forbidden = super::super::admin_purge(
+            State(state),
+            Extension(admin.clone()),
+            Some(Extension(auth_user("alice"))),
+            HeaderMap::new(),
+            Json(json!({"older_than_days": 7, "confirmation": "PURGE"})),
+        )
+        .await;
+        assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+
+        let stale = super::super::admin_enable_user(
+            Extension(admin.clone()),
+            Some(Extension(auth_user("alice"))),
+            csrf_headers(&admin, "alice"),
+            Path("bob".to_string()),
+            Json(json!({"expected_fingerprint": "stale"})),
+        )
+        .await;
+        assert_eq!(stale.status(), StatusCode::CONFLICT);
+    }
+    fn session_info(stream_id: &str, owner: &str, generation: u64, created_at: u64) -> SessionInfo {
+        SessionInfo {
+            session_id: format!("session-{stream_id}"),
+            tab_id: "tab".to_string(),
+            stream_id: stream_id.to_string(),
+            generation,
+            host: "db01".to_string(),
+            port: 22,
+            username: "tester".to_string(),
+            owner_ldap_username: owner.to_string(),
+            created_at,
+            last_activity: created_at,
+            rows: 24,
+            cols: 80,
+            attached: 0,
+            closed: false,
+            idle_seconds: 0,
+            capture: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn admin_sessions_pages_seeded_sessions() {
+        let (_dir, admin, state) = fixture();
+        state
+            .sessions
+            .seed_info(session_info("stream-a", "alice", 1, 10));
+        state
+            .sessions
+            .seed_info(session_info("stream-b", "bob", 2, 20));
+        let mut params = HashMap::new();
+        params.insert("limit".to_string(), "1".to_string());
+        let first = super::super::admin_sessions(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Some(Extension(auth_user("alice"))),
+            Query(params.clone()),
+        )
+        .await;
+        let value = response_json(first).await;
+        assert_eq!(value["total"], 2);
+        assert_eq!(value["items"].as_array().unwrap().len(), 1);
+        assert_eq!(value["next_cursor"], "1");
+
+        params.insert("cursor".to_string(), "1".to_string());
+        let second = super::super::admin_sessions(
+            State(state),
+            Extension(admin),
+            Some(Extension(auth_user("alice"))),
+            Query(params),
+        )
+        .await;
+        let value = response_json(second).await;
+        assert_eq!(value["items"].as_array().unwrap().len(), 1);
+        assert_eq!(value["next_cursor"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn admin_users_and_disable_include_seeded_sessions() {
+        let (_dir, admin, state) = fixture();
+        state
+            .sessions
+            .seed_info(session_info("stream-b", "bob", 3, 10));
+        let users = super::super::admin_users(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Some(Extension(auth_user("alice"))),
+        )
+        .await;
+        let value = response_json(users).await;
+        let bob = value["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["username"] == "bob")
+            .unwrap();
+        assert_eq!(bob["active_sessions"], 1);
+
+        let disabled = super::super::admin_disable_user(
+            State(state),
+            Extension(admin.clone()),
+            Some(Extension(auth_user("alice"))),
+            csrf_headers(&admin, "alice"),
+            Path("bob".to_string()),
+            Json(json!({"expected_fingerprint": admin.policy_snapshot().unwrap().fingerprint})),
+        )
+        .await;
+        assert_eq!(disabled.status(), StatusCode::OK);
+        let value = response_json(disabled).await;
+        assert_eq!(value["closed_tabs"], 1);
+    }
+
+    #[tokio::test]
+    async fn admin_interrupt_and_kick_seeded_sessions() {
+        let (_dir, admin, state) = fixture();
+        state
+            .sessions
+            .seed_info(session_info("stream-a", "bob", 7, 10));
+        let headers = csrf_headers(&admin, "alice");
+
+        let mismatch = super::super::admin_interrupt(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Some(Extension(auth_user("alice"))),
+            headers.clone(),
+            Path("stream-a".to_string()),
+            Json(json!({"generation": 8})),
+        )
+        .await;
+        assert_eq!(mismatch.status(), StatusCode::CONFLICT);
+
+        let interrupted = super::super::admin_interrupt(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Some(Extension(auth_user("alice"))),
+            headers.clone(),
+            Path("stream-a".to_string()),
+            Json(json!({"generation": 7})),
+        )
+        .await;
+        assert_eq!(interrupted.status(), StatusCode::OK);
+        let value = response_json(interrupted).await;
+        assert_eq!(value["status"], "unknown");
+        assert_eq!(value["ok"], false);
+
+        let kicked = super::super::admin_kick(
+            State(state),
+            Extension(admin),
+            Some(Extension(auth_user("alice"))),
+            headers,
+            Path("stream-a".to_string()),
+            Json(json!({"generation": 7})),
+        )
+        .await;
+        assert_eq!(kicked.status(), StatusCode::OK);
+        let value = response_json(kicked).await;
+        assert_eq!(value["status"], "closed");
+    }
+
+    #[test]
+    fn interrupt_statuses_cover_every_variant() {
+        assert_eq!(
+            super::super::interrupt_status(crate::session::InterruptResult::Sent),
+            ("sent", true)
+        );
+        assert_eq!(
+            super::super::interrupt_status(crate::session::InterruptResult::Queued),
+            ("queued", true)
+        );
+        assert_eq!(
+            super::super::interrupt_status(crate::session::InterruptResult::Unknown),
+            ("unknown", false)
+        );
+    }
+}
+
+#[tokio::test]
+async fn api_create_session_maps_error_statuses() {
+    let (state, _dir) = test_state();
+    let invalid = super::api_create_session(
+        State(state.clone()),
+        token_headers(),
+        Json(json!({"host": "", "username": "alice"})),
+    )
+    .await;
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = crate::config::Config {
+        bind_host: "127.0.0.1".parse().unwrap(),
+        bind_port: 0,
+        known_hosts: dir.path().join("known_hosts"),
+        sessions_file: dir.path().join("sessions.json"),
+        api_token: Some("test-token".to_string()),
+        allow_private_hosts: true,
+        max_sessions: 0,
+        ..crate::config::Config::default()
+    };
+    let config = Arc::new(config);
+    let store = Arc::new(crate::hostkeys::HostKeyStore::new(
+        config.known_hosts.clone(),
+        false,
+    ));
+    let sftp = crate::sftp::SftpManager::new(config.clone());
+    let sessions = crate::session::SessionManager::new(config.clone(), store);
+    sessions.set_sftp_manager(&sftp);
+    let uploads = crate::upload::UploadStore::new(config.clone(), sftp.clone());
+    let state = AppState::new(config, sessions, sftp, uploads);
+    let capacity = super::api_create_session(
+        State(state),
+        token_headers(),
+        Json(json!({"host": "example.test", "username": "alice"})),
+    )
+    .await;
+    assert_eq!(capacity.status(), StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn upload_init_rejects_unreadable_and_invalid_bodies() {
+    let (state, _dir) = test_state();
+    let invalid = super::upload_init(
+        State(state.clone()),
+        Query(HashMap::new()),
+        Request::builder().body(Body::from("not json")).unwrap(),
+    )
+    .await;
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+
+    let too_large = super::upload_init(
+        State(state),
+        Query(HashMap::new()),
+        Request::builder()
+            .body(Body::from(vec![b'a'; 70 * 1024]))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(too_large.status(), StatusCode::BAD_REQUEST);
 }

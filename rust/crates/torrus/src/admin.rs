@@ -182,10 +182,8 @@ impl AdminState {
         } else {
             allowed.retain(|user| user.to_ascii_lowercase() != folded);
         }
-        set_allowed_users(&mut document, &allowed)?;
-        let rendered = serde_yaml::to_string(&document).map_err(|error| {
-            PolicyError::Invalid(format!("LDAP configuration could not be rendered: {error}"))
-        })?;
+        set_allowed_users(&mut document, &allowed);
+        let rendered = serde_yaml::to_string(&document).expect("policy documents always serialize");
         let backup_id = backup_name(path, &current);
         let backup = path.with_file_name(&backup_id);
         std::fs::copy(path, &backup)?;
@@ -371,14 +369,11 @@ fn allowed_users(document: &serde_yaml::Value) -> Result<Vec<String>, PolicyErro
         .collect())
 }
 
-fn set_allowed_users(
-    document: &mut serde_yaml::Value,
-    allowed: &[String],
-) -> Result<(), PolicyError> {
+fn set_allowed_users(document: &mut serde_yaml::Value, allowed: &[String]) {
     let ldap = document
         .get_mut("ldap")
         .and_then(serde_yaml::Value::as_mapping_mut)
-        .ok_or_else(|| PolicyError::Invalid("LDAP configuration must contain ldap".to_string()))?;
+        .expect("allowed_users validated the ldap mapping");
     ldap.insert(
         serde_yaml::Value::String("allowed_users".to_string()),
         serde_yaml::Value::Sequence(
@@ -388,7 +383,6 @@ fn set_allowed_users(
                 .collect(),
         ),
     );
-    Ok(())
 }
 
 fn fingerprint(raw: &[u8]) -> String {

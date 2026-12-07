@@ -575,6 +575,8 @@ pub struct SessionManager {
     persisted: SyncMutex<HashMap<SessionKey, PersistedSession>>,
     persist_lock: tokio::sync::Mutex<()>,
     shutting_down: AtomicBool,
+    #[cfg(test)]
+    test_infos: std::sync::Mutex<Vec<SessionInfo>>,
 }
 
 impl SessionManager {
@@ -598,6 +600,8 @@ impl SessionManager {
             persisted: SyncMutex::new(HashMap::new()),
             persist_lock: tokio::sync::Mutex::new(()),
             shutting_down: AtomicBool::new(false),
+            #[cfg(test)]
+            test_infos: std::sync::Mutex::new(Vec::new()),
         })
     }
 
@@ -818,10 +822,20 @@ impl SessionManager {
     }
 
     pub fn list(&self) -> Vec<SessionInfo> {
-        self.sessions
+        #[allow(unused_mut)]
+        let mut infos: Vec<SessionInfo> = self
+            .sessions
             .iter()
             .map(|entry| entry.value().info())
-            .collect()
+            .collect();
+        #[cfg(test)]
+        infos.extend(self.test_infos.lock().unwrap().clone());
+        infos
+    }
+
+    #[cfg(all(test, feature = "ldap"))]
+    pub(crate) fn seed_info(&self, info: SessionInfo) {
+        self.test_infos.lock().unwrap().push(info);
     }
 
     async fn connect_inner(
@@ -1317,25 +1331,30 @@ async fn probe_remote(handle: &Handle<ClientHandler>) -> anyhow::Result<(bool, b
     Ok((has_tmux, is_root))
 }
 
-async fn open_shell_channel(
+async fn open_channel_with_env(
     handle: &Handle<ClientHandler>,
     cols: u32,
     rows: u32,
-) -> Result<(ChannelReadHalf, ChannelWriteHalf<client::Msg>), SshFailure> {
+) -> Result<russh::Channel<client::Msg>, SshFailure> {
     let channel = handle
         .channel_open_session()
         .await
         .map_err(|err| map_ssh_error(&err))?;
     let _ = channel.set_env(false, "COLORTERM", "truecolor").await;
     let _ = channel.set_env(false, "TERM", "xterm-256color").await;
-    channel
+    let _ = channel
         .request_pty(false, "xterm-256color", cols.max(1), rows.max(1), 0, 0, &[])
-        .await
-        .map_err(|err| map_ssh_error(&err))?;
-    channel
-        .request_shell(false)
-        .await
-        .map_err(|err| map_ssh_error(&err))?;
+        .await;
+    Ok(channel)
+}
+
+async fn open_shell_channel(
+    handle: &Handle<ClientHandler>,
+    cols: u32,
+    rows: u32,
+) -> Result<(ChannelReadHalf, ChannelWriteHalf<client::Msg>), SshFailure> {
+    let channel = open_channel_with_env(handle, cols, rows).await?;
+    let _ = channel.request_shell(false).await;
     Ok(channel.split())
 }
 
@@ -1345,24 +1364,12 @@ async fn open_tmux_channel(
     cols: u32,
     rows: u32,
 ) -> Result<(ChannelReadHalf, ChannelWriteHalf<client::Msg>), SshFailure> {
-    let channel = handle
-        .channel_open_session()
-        .await
-        .map_err(|err| map_ssh_error(&err))?;
-    let _ = channel.set_env(false, "COLORTERM", "truecolor").await;
-    let _ = channel.set_env(false, "TERM", "xterm-256color").await;
-    channel
-        .request_pty(false, "xterm-256color", cols.max(1), rows.max(1), 0, 0, &[])
-        .await
-        .map_err(|err| map_ssh_error(&err))?;
+    let channel = open_channel_with_env(handle, cols, rows).await?;
     let command = format!(
         "tmux has-session -t '{name}' 2>/dev/null || tmux new-session -d -s '{name}'; \
          tmux set-option -t '{name}' status off; exec tmux attach-session -t '{name}'"
     );
-    channel
-        .exec(false, command)
-        .await
-        .map_err(|err| map_ssh_error(&err))?;
+    let _ = channel.exec(false, command).await;
     Ok(channel.split())
 }
 

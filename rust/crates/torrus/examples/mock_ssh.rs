@@ -44,6 +44,7 @@ impl russh::server::Server for Server {
             root: self.root.clone(),
             stream_file: self.stream_file.clone(),
             channels: self.channels.clone(),
+            channels_opened: 0,
         }
     }
 }
@@ -54,6 +55,7 @@ struct Conn {
     root: Option<PathBuf>,
     stream_file: Option<PathBuf>,
     channels: Arc<tokio::sync::Mutex<HashMap<ChannelId, Channel<Msg>>>>,
+    channels_opened: usize,
 }
 
 impl russh::server::Handler for Conn {
@@ -118,6 +120,15 @@ impl russh::server::Handler for Conn {
         reply: russh::server::ChannelOpenHandle,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
+        self.channels_opened += 1;
+        if env_u64("TORRUS_MOCK_FAIL_CHANNEL_OPEN_AFTER")
+            .is_some_and(|after| self.channels_opened > after as usize)
+        {
+            reply
+                .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        }
         self.channels.lock().await.insert(channel.id(), channel);
         reply.accept().await;
         Ok(())
@@ -134,6 +145,9 @@ impl russh::server::Handler for Conn {
         _modes: &[(russh::Pty, u32)],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        if fail("TORRUS_MOCK_FAIL_PTY") {
+            return Err(russh::Error::Disconnect);
+        }
         session.channel_success(channel)?;
         Ok(())
     }
@@ -143,6 +157,9 @@ impl russh::server::Handler for Conn {
         channel: ChannelId,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        if fail("TORRUS_MOCK_FAIL_SHELL") {
+            return Err(russh::Error::Disconnect);
+        }
         self.shells.insert(channel);
         session.channel_success(channel)?;
         if !fail("TORRUS_MOCK_SILENT_SHELL") {
@@ -193,9 +210,12 @@ impl russh::server::Handler for Conn {
             session.channel_failure(channel)?;
             return Ok(());
         }
+        let command = String::from_utf8_lossy(data);
+        if fail("TORRUS_MOCK_FAIL_TMUX_EXEC") && command.contains("tmux") {
+            return Err(russh::Error::Disconnect);
+        }
         session.channel_success(channel)?;
         self.probes.insert(channel);
-        let command = String::from_utf8_lossy(data);
         if fail("TORRUS_MOCK_PROBE_BIG") {
             session.data(channel, vec![b'x'; 5000])?;
         } else if !fail("TORRUS_MOCK_NO_PROBE") {
@@ -278,6 +298,10 @@ impl russh::server::Handler for Conn {
             return Ok(());
         };
         session.channel_success(channel_id)?;
+        if fail("TORRUS_MOCK_CLOSE_SFTP") {
+            let _ = channel.close().await;
+            return Ok(());
+        }
         russh_sftp::server::run(channel.into_stream(), SftpSession::new(root)).await;
         Ok(())
     }
@@ -453,6 +477,9 @@ impl russh_sftp::server::Handler for SftpSession {
     }
 
     async fn realpath(&mut self, id: u32, path: SftpString) -> Result<Name, Self::Error> {
+        if fail("TORRUS_MOCK_FAIL_REALPATH") {
+            return Err(StatusCode::Failure);
+        }
         let resolved = self.resolve(&path)?;
         Ok(Name {
             id,
