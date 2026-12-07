@@ -170,4 +170,4 @@ jobs:
           cargo build
           cargo build -p torrus --example mock_ssh
       - name: End-to-end
-        run: bash scripts/e2e.sh
+        run: timeout 900 bash scripts/e2e.sh

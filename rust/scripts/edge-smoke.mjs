@@ -605,6 +605,7 @@ const main = async () => {
 
   await new Promise(resolve => setTimeout(resolve, 150))
   socket.close()
+  setTimeout(() => process.exit(0), 100)
 }
 
 main().catch(error => {
