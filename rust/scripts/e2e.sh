@@ -737,7 +737,7 @@ if "$RUST_DIR/target/debug/torrus" serve --ldap-config "$WORK/ldap.yml" \
   echo "LDAP config was accepted by a build without LDAP" >&2
   exit 1
 fi
-grep -q "LDAP authentication is not implemented" "$WORK/ldap.out"
+grep -q "LDAP authentication is not built in" "$WORK/ldap.out"
 
 node "$RUST_DIR/scripts/rate-smoke.mjs" "http://127.0.0.1:$WEB_PORT" 1
 head -c 70000 /dev/zero | tr '\0' 'a' >"$WORK/oversized.json"
@@ -757,6 +757,18 @@ if "$RUST_DIR/target/debug/torrus" serve --ldap-config "$WORK/ldap.json" >/dev/n
 fi
 if TORRUS_LDAP_CONFIG="$WORK/ldap.json" "$RUST_DIR/target/debug/torrus" serve >/dev/null 2>&1; then
   echo "ldap env was accepted" >&2
+  exit 1
+fi
+if "$RUST_DIR/target/debug/torrus" serve --trusted-auth-proxy 127.0.0.1/32 --user-header X-Forwarded-User >/dev/null 2>&1; then
+  echo "trusted proxy was accepted without the ldap feature" >&2
+  exit 1
+fi
+if TORRUS_TRUSTED_AUTH_PROXIES="127.0.0.1/32" "$RUST_DIR/target/debug/torrus" serve >/dev/null 2>&1; then
+  echo "trusted proxy env was accepted without the ldap feature" >&2
+  exit 1
+fi
+if "$RUST_DIR/target/debug/torrus" serve --require-auth >/dev/null 2>&1; then
+  echo "require-auth was accepted without an auth source" >&2
   exit 1
 fi
 echo "cli guards ok"
