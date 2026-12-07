@@ -2,6 +2,8 @@
 //   node rust/scripts/sftp-smoke.mjs http://127.0.0.1:18080 12223
 import { io } from '../../frontend/node_modules/socket.io-client/build/esm/index.js'
 import { writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 
 const [url = 'http://127.0.0.1:18080', portArg = '12223'] = process.argv.slice(2)
 const port = Number(portArg)
@@ -433,7 +435,7 @@ const main = async () => {
   assert(bulk.status === 200, `bulk status ${bulk.status}`)
   const zip = Buffer.from(await bulk.arrayBuffer())
   assert(zip.subarray(0, 2).toString() === 'PK', 'bulk response is not a zip')
-  writeFileSync('/private/var/folders/0y/f4bq0sk94ql77w21gshzvtqw0000gn/T/opencode/torrus-bulk.zip', zip)
+  writeFileSync(join(tmpdir(), 'torrus-bulk.zip'), zip)
   console.log('bulk zip ok:', zip.length, 'bytes')
 
   const deleted = waitFor('sftp:delete:result', p => p.tab_id === tab_id)
