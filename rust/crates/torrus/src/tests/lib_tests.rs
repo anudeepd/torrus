@@ -60,15 +60,6 @@ async fn open_browser_handles_success_and_spawn_failure() {
         }
     }
     tokio::time::sleep(Duration::from_millis(50)).await;
-    {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-        let old = std::env::var_os("PATH");
-        unsafe { std::env::remove_var("PATH") };
-        open_browser("http://127.0.0.1:1");
-        if let Some(value) = old {
-            unsafe { std::env::set_var("PATH", value) }
-        } else {
-            unsafe { std::env::remove_var("PATH") }
-        }
-    }
+    // Never unset PATH here. execvp falls back to a default path containing
+    // /usr/bin, so the production opener would launch a real browser.
 }
