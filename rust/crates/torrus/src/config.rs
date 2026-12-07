@@ -79,6 +79,12 @@ pub struct Config {
     pub ldap_idle_timeout: u64,
     /// LDAP usernames allowed into the admin console.
     pub admin_users: Vec<String>,
+    /// CIDRs allowed to supply the trusted authentication header.
+    pub trusted_auth_proxies: Vec<String>,
+    /// Header carrying the proxy-authenticated username.
+    pub auth_user_header: String,
+    /// Reject unauthenticated requests when a trusted auth source is configured.
+    pub require_auth: bool,
 }
 
 impl Default for Config {
@@ -135,6 +141,18 @@ impl Default for Config {
                         .collect()
                 })
                 .unwrap_or_default(),
+            trusted_auth_proxies: std::env::var("TORRUS_TRUSTED_AUTH_PROXIES")
+                .map(|value| {
+                    value
+                        .split(',')
+                        .map(|entry| entry.trim().to_string())
+                        .filter(|entry| !entry.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default(),
+            auth_user_header: std::env::var("TORRUS_AUTH_USER_HEADER")
+                .unwrap_or_else(|_| "X-Forwarded-User".to_string()),
+            require_auth: env_flag("TORRUS_REQUIRE_AUTH", false),
         }
     }
 }

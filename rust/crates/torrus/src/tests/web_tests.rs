@@ -851,7 +851,7 @@ proxy:
             admin_users: vec!["alice".to_string()],
             ..(*state.config).clone()
         };
-        let admin = AdminState::new(&config, auth);
+        let admin = AdminState::new(&config, Some(auth));
         (dir, admin, state)
     }
 
@@ -944,6 +944,76 @@ proxy:
             .unwrap();
         let value: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(value["is_admin"], false);
+    }
+
+    #[tokio::test]
+    async fn trusted_mode_admin_state_works_without_ldap() {
+        let (state, _state_dir) = test_state();
+        let config = Config {
+            admin_users: vec!["alice".to_string()],
+            ldap_config: None,
+            ..Config::default()
+        };
+        let admin = AdminState::new(&config, None);
+        let csrf = super::super::admin_csrf(
+            Extension(admin.clone()),
+            Some(Extension(auth_user("alice"))),
+        )
+        .await;
+        assert_eq!(csrf.status(), StatusCode::OK);
+
+        let policy = super::super::admin_policy(
+            Extension(admin.clone()),
+            Some(Extension(auth_user("alice"))),
+        )
+        .await;
+        assert_eq!(policy.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let users = super::super::admin_users(
+            State(state),
+            Extension(admin),
+            Some(Extension(auth_user("alice"))),
+        )
+        .await;
+        assert_eq!(users.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn admin_activity_reads_the_audit_store() {
+        let (dir, admin, state) = fixture();
+        let audit = crate::audit::AuditStore::open(Some(dir.path().join("audit.db"))).unwrap();
+        audit.observe_input(
+            crate::audit::TerminalMeta {
+                owner: "alice",
+                session_id: "session",
+                tab_id: "tab",
+                host: "db01",
+                port: 22,
+                username: "tester",
+            },
+            b"ls -la\r",
+            false,
+        );
+        let state = state.with_audit(audit);
+        let response = super::super::admin_activity(
+            State(state),
+            Extension(admin),
+            Some(Extension(auth_user("alice"))),
+            Query(HashMap::new()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert!(
+            value["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["input"] == "ls -la" && item["kind"] == "command")
+        );
     }
 
     #[tokio::test]

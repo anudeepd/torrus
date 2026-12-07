@@ -51,6 +51,8 @@ pub struct AppState {
     pub sftp: Arc<SftpManager>,
     pub uploads: Arc<UploadStore>,
     pub rate: Arc<RateLimiter>,
+    #[cfg(feature = "ldap")]
+    pub audit: Option<Arc<crate::audit::AuditStore>>,
 }
 
 impl AppState {
@@ -66,7 +68,15 @@ impl AppState {
             sftp,
             uploads,
             rate: Arc::new(RateLimiter::new()),
+            #[cfg(feature = "ldap")]
+            audit: None,
         }
+    }
+
+    #[cfg(feature = "ldap")]
+    pub fn with_audit(mut self, audit: Arc<crate::audit::AuditStore>) -> Self {
+        self.audit = Some(audit);
+        self
     }
 }
 
@@ -302,12 +312,14 @@ async fn admin_policy(
     if let Err(response) = admin_actor(&admin, user.as_ref().map(|Extension(user)| user)) {
         return response;
     }
+    let mut pending: Vec<String> = admin.disabled_users().into_iter().collect();
+    pending.sort();
     match admin.policy_snapshot() {
         Ok(snapshot) => Json(json!({
             "ok": true,
             "fingerprint": snapshot.fingerprint,
             "allowed_users": snapshot.allowed_users,
-            "pending_users": Vec::<String>::new(),
+            "pending_users": pending,
             "restart_required": false,
         }))
         .into_response(),
@@ -324,19 +336,21 @@ async fn admin_users(
     if let Err(response) = admin_actor(&admin, user.as_ref().map(|Extension(user)| user)) {
         return response;
     }
-    let snapshot = match admin.policy_snapshot() {
-        Ok(snapshot) => snapshot,
+    let allowed = match admin.policy_snapshot() {
+        Ok(snapshot) => snapshot.allowed_users,
+        Err(PolicyError::Unavailable(_)) => Vec::new(),
         Err(error) => return policy_response(&error),
     };
     let sessions = state.sessions.list();
     let disabled = admin.disabled_users();
-    let mut usernames: BTreeSet<String> = snapshot.allowed_users.into_iter().collect();
+    let mut usernames: BTreeSet<String> = allowed.into_iter().collect();
     for session in &sessions {
         if !session.owner_ldap_username.is_empty() {
             usernames.insert(session.owner_ldap_username.clone());
         }
     }
     usernames.extend(disabled.iter().cloned());
+    usernames.extend(admin.admin_usernames().iter().cloned());
     let items: Vec<Value> = usernames
         .into_iter()
         .map(|username| {
@@ -473,12 +487,13 @@ async fn admin_interrupt(
         crate::session::InterruptResult::Queued => "queued",
         crate::session::InterruptResult::Unknown => "unknown",
     };
-    Json(json!({
+    let payload = json!({
         "ok": status != "unknown",
         "status": status,
         "generation": generation,
-    }))
-    .into_response()
+    });
+    admin.publish("interrupt", payload.clone());
+    Json(payload).into_response()
 }
 
 #[cfg(feature = "ldap")]
@@ -520,13 +535,26 @@ async fn admin_kick(
         .sessions
         .close_session(&key, "Closed by an administrator.")
         .await;
-    Json(json!({"ok": true, "status": "closed", "generation": generation})).into_response()
+    let payload = json!({"ok": true, "status": "closed", "generation": generation});
+    admin.publish("kick", payload.clone());
+    Json(payload).into_response()
 }
 
 #[cfg(feature = "ldap")]
 fn valid_admin_identity(username: &str) -> bool {
     let username = username.trim();
     !username.is_empty() && username.len() <= 128 && !username.contains('\0')
+}
+
+#[cfg(feature = "ldap")]
+fn policy_success(
+    admin: &AdminState,
+    mutation: &crate::admin::PolicyMutation,
+    state: &str,
+) -> Response {
+    let payload = policy_payload(mutation, state);
+    admin.publish("policy", payload.clone());
+    Json(payload).into_response()
 }
 
 #[cfg(feature = "ldap")]
@@ -563,7 +591,7 @@ async fn admin_add_user(
     }
     let expected = body.get("expected_fingerprint").and_then(Value::as_str);
     match admin.policy_mutate(username.trim(), true, expected) {
-        Ok(mutation) => Json(policy_payload(&mutation, "allowed")).into_response(),
+        Ok(mutation) => policy_success(&admin, &mutation, "allowed"),
         Err(error) => policy_response(&error),
     }
 }
@@ -590,7 +618,10 @@ async fn admin_enable_user(
     }
     let expected = body.get("expected_fingerprint").and_then(Value::as_str);
     match admin.policy_mutate(username.trim(), true, expected) {
-        Ok(mutation) => Json(policy_payload(&mutation, "allowed")).into_response(),
+        Ok(mutation) => {
+            admin.restore_user(username.trim());
+            policy_success(&admin, &mutation, "allowed")
+        }
         Err(error) => policy_response(&error),
     }
 }
@@ -629,6 +660,7 @@ async fn admin_disable_user(
         Ok(mutation) => mutation,
         Err(error) => return policy_response(&error),
     };
+    let revoked = admin.revoke_user(&username);
     let mut closed = 0_u64;
     for session in state.sessions.list() {
         if session.owner_ldap_username.eq_ignore_ascii_case(&username) {
@@ -642,25 +674,65 @@ async fn admin_disable_user(
     }
     let mut payload = policy_payload(&mutation, "disabled");
     if let Some(object) = payload.as_object_mut() {
-        object.insert("revoked_cookies".to_string(), json!(0));
+        object.insert("revoked_cookies".to_string(), json!(revoked));
         object.insert("closed_tabs".to_string(), json!(closed));
     }
+    admin.publish("policy", payload.clone());
     Json(payload).into_response()
 }
 
 #[cfg(feature = "ldap")]
 async fn admin_activity(
+    State(state): State<AppState>,
     Extension(admin): Extension<AdminState>,
     user: Option<Extension<AuthUser>>,
+    Query(params): Query<HashMap<String, String>>,
 ) -> Response {
     if let Err(response) = admin_actor(&admin, user.as_ref().map(|Extension(user)| user)) {
         return response;
     }
-    Json(json!({"items": [], "observed_at": crate::admin::unix_now()})).into_response()
+    let value = |name: &str| {
+        params
+            .get(name)
+            .map(String::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    };
+    let filter = crate::audit::AuditFilter {
+        username: value("username"),
+        input: value("input"),
+        since: value("since"),
+        until: value("until"),
+        host: value("host"),
+        kind: value("kind"),
+        limit: params
+            .get("limit")
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(100),
+    };
+    let Some(audit) = &state.audit else {
+        return Json(json!({"items": [], "observed_at": crate::admin::unix_now()})).into_response();
+    };
+    match audit.activity(&filter) {
+        Ok(items) => Json(json!({
+            "items": items,
+            "observed_at": crate::admin::unix_now(),
+        }))
+        .into_response(),
+        Err(error) => {
+            tracing::warn!(%error, "reading audit activity failed");
+            api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "audit_unavailable",
+                "Audit storage is not available.",
+            )
+        }
+    }
 }
 
 #[cfg(feature = "ldap")]
 async fn admin_retention(
+    State(state): State<AppState>,
     Extension(admin): Extension<AdminState>,
     user: Option<Extension<AuthUser>>,
     Query(params): Query<HashMap<String, String>>,
@@ -673,10 +745,24 @@ async fn admin_retention(
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(30)
         .clamp(7, 3650);
+    let eligible = match &state.audit {
+        Some(audit) => match audit.count_older_than(days) {
+            Ok(count) => count,
+            Err(error) => {
+                tracing::warn!(%error, "counting audit retention rows failed");
+                return api_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "audit_unavailable",
+                    "Audit storage is not available.",
+                );
+            }
+        },
+        None => 0,
+    };
     Json(json!({
         "cutoff_days": days,
         "minimum_age_days": 7,
-        "eligible_count": 0,
+        "eligible_count": eligible,
         "terminal_rows_only": true,
         "admin_events_retained": true,
         "observed_at": crate::admin::unix_now(),
@@ -686,6 +772,7 @@ async fn admin_retention(
 
 #[cfg(feature = "ldap")]
 async fn admin_purge(
+    State(state): State<AppState>,
     Extension(admin): Extension<AdminState>,
     user: Option<Extension<AuthUser>>,
     headers: HeaderMap,
@@ -712,7 +799,23 @@ async fn admin_purge(
             "Type PURGE and choose retention between 7 and 3650 days.",
         );
     }
-    Json(json!({"ok": true, "removed": 0, "older_than_days": days})).into_response()
+    let removed = match &state.audit {
+        Some(audit) => match audit.purge_older_than(days) {
+            Ok(removed) => removed,
+            Err(error) => {
+                tracing::warn!(%error, "purging audit retention rows failed");
+                return api_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "audit_unavailable",
+                    "Audit storage is not available.",
+                );
+            }
+        },
+        None => 0,
+    };
+    let payload = json!({"ok": true, "removed": removed, "older_than_days": days});
+    admin.publish("purge", payload.clone());
+    Json(payload).into_response()
 }
 
 #[allow(dead_code)]
@@ -808,12 +911,24 @@ async fn upload_put(
     state.uploads.put(Path(id), Query(params), body).await
 }
 
+#[allow(unused_variables)]
 async fn upload_complete(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    state.uploads.complete(Path(id), Query(params)).await
+    let download = state
+        .uploads
+        .complete(Path(id.clone()), Query(params.clone()))
+        .await;
+    #[cfg(feature = "ldap")]
+    if download.status() == StatusCode::OK
+        && let Some((tab_id, destination, size)) = state.uploads.audit_info(&id)
+        && let Some(tab) = state.sftp.get(&tab_id)
+    {
+        audit_sftp(&state, &tab, "upload", &destination, size, "");
+    }
+    download
 }
 
 async fn upload_cancel(
@@ -824,6 +939,39 @@ async fn upload_cancel(
     state.uploads.cancel(Path(id), Query(params)).await
 }
 
+#[cfg(feature = "ldap")]
+fn audit_sftp(
+    state: &AppState,
+    tab: &SftpTab,
+    operation: &str,
+    path: &str,
+    size: u64,
+    detail: &str,
+) {
+    let Some(audit) = &state.audit else {
+        return;
+    };
+    let key = SessionKey::new(&tab.session_id, &tab.source_tab_id);
+    let Some(session) = state.sessions.get(&key) else {
+        return;
+    };
+    audit.record_sftp(
+        crate::audit::TerminalMeta {
+            owner: &session.owner,
+            session_id: &tab.session_id,
+            tab_id: &tab.source_tab_id,
+            host: &session.host,
+            port: session.port,
+            username: &session.username,
+        },
+        operation,
+        path,
+        size,
+        detail,
+    );
+}
+
+#[allow(unused_variables)]
 async fn sftp_download(
     State(state): State<AppState>,
     Query(params): Query<HashMap<String, String>>,
@@ -838,17 +986,19 @@ async fn sftp_download(
             "Request parameters are invalid.",
         );
     }
-    if state.sftp.get_checked(&tab_id, &session_id).is_none() {
+    let Some(tab) = state.sftp.get_checked(&tab_id, &session_id) else {
         return api_error(
             StatusCode::FORBIDDEN,
             "session_owner_mismatch",
             "Session is not available.",
         );
-    }
+    };
     let (file, size, name) = match state.sftp.stream_download(&tab_id, &path).await {
         Ok(value) => value,
         Err(err) => return sftp_http_error(err),
     };
+    #[cfg(feature = "ldap")]
+    audit_sftp(&state, &tab, "download", &path, size, "");
     let disposition = attachment_disposition(&name);
     let mut response = Response::builder()
         .status(StatusCode::OK)
@@ -899,6 +1049,10 @@ async fn sftp_bulk_download(
         Ok(value) => value,
         Err(err) => return sftp_http_error(err),
     };
+    #[cfg(feature = "ldap")]
+    for item in &items {
+        audit_sftp(&state, &tab, "bulk_download", &item.path, item.size, "");
+    }
     let zip = state.sftp.stream_zip(&tab, items);
     let name = format!("torrus-bulk-{}.zip", unix_now());
     Response::builder()
@@ -1356,6 +1510,7 @@ fn sftp_http_error(err: SftpError) -> Response {
 }
 
 /// Register every event handler for a freshly connected Socket.IO socket.
+#[allow(unused_variables)]
 pub fn on_connect(socket: SocketRef, state: AppState) {
     let sid = socket.id.to_string();
     tracing::info!(sid, "client connected");
@@ -1492,6 +1647,27 @@ pub fn on_connect(socket: SocketRef, state: AppState) {
                 }
                 _ => return,
             };
+            let sensitive = data
+                .get("sensitive")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            #[cfg(feature = "ldap")]
+            if let Some(audit) = &state.audit
+                && let Some(session) = state.sessions.get(&key)
+            {
+                audit.observe_input(
+                    crate::audit::TerminalMeta {
+                        owner: &session.owner,
+                        session_id: &key.session_id,
+                        tab_id: &key.tab_id,
+                        host: &session.host,
+                        port: session.port,
+                        username: &session.username,
+                    },
+                    &bytes,
+                    sensitive,
+                );
+            }
             state.sessions.input(&key, bytes).await;
         }
     });
@@ -1672,7 +1848,7 @@ pub fn on_connect(socket: SocketRef, state: AppState) {
     socket.on("sftp:download", {
         let state = state.clone();
         async move |socket: SocketRef, Data::<Value>(data)| {
-            let Some((_session_id, tab_id, _tab)) =
+            let Some((_session_id, tab_id, tab)) =
                 require_tab(&state, &socket, &data, Some("download"))
             else {
                 return;
@@ -1689,6 +1865,8 @@ pub fn on_connect(socket: SocketRef, state: AppState) {
             }
             match state.sftp.inline_download(&tab_id, path).await {
                 Ok(download) => {
+                    #[cfg(feature = "ldap")]
+                    audit_sftp(&state, &tab, "download", &download.path, download.size, "");
                     let _ = socket.emit(
                         "sftp:download:result",
                         &json!({
@@ -1709,8 +1887,7 @@ pub fn on_connect(socket: SocketRef, state: AppState) {
     socket.on("sftp:delete", {
         let state = state.clone();
         async move |socket: SocketRef, Data::<Value>(data)| {
-            let Some((_session_id, tab_id, _tab)) = require_tab(&state, &socket, &data, None)
-            else {
+            let Some((_session_id, tab_id, tab)) = require_tab(&state, &socket, &data, None) else {
                 return;
             };
             let paths: Vec<String> = match data.get("paths") {
@@ -1738,7 +1915,11 @@ pub fn on_connect(socket: SocketRef, state: AppState) {
             let mut results = Vec::with_capacity(paths.len());
             for path in paths {
                 match state.sftp.delete(&tab_id, &path).await {
-                    Ok(resolved) => results.push(json!({"ok": true, "path": resolved})),
+                    Ok(resolved) => {
+                        #[cfg(feature = "ldap")]
+                        audit_sftp(&state, &tab, "delete", &resolved, 0, "");
+                        results.push(json!({"ok": true, "path": resolved}));
+                    }
                     Err(err) => results.push(json!({
                         "ok": false,
                         "path": path,
@@ -1760,13 +1941,15 @@ pub fn on_connect(socket: SocketRef, state: AppState) {
     socket.on("sftp:rename", {
         let state = state.clone();
         async move |socket: SocketRef, Data::<Value>(data)| {
-            let Some((_session_id, tab_id, _tab)) = require_tab(&state, &socket, &data, Some("rename")) else {
+            let Some((_session_id, tab_id, tab)) = require_tab(&state, &socket, &data, Some("rename")) else {
                 return;
             };
             let old_path = as_str(data.get("old_path"), "");
             let new_path = as_str(data.get("new_path"), "");
             match state.sftp.rename(&tab_id, old_path, new_path).await {
                 Ok((old_path, new_path)) => {
+                    #[cfg(feature = "ldap")]
+                    audit_sftp(&state, &tab, "rename", &old_path, 0, &new_path);
                     let _ = socket.emit(
                         "sftp:rename:result",
                         &json!({"tab_id": tab_id, "ok": true, "old_path": old_path, "new_path": new_path}),
@@ -1780,7 +1963,7 @@ pub fn on_connect(socket: SocketRef, state: AppState) {
     socket.on("sftp:mkdir", {
         let state = state.clone();
         async move |socket: SocketRef, Data::<Value>(data)| {
-            let Some((_session_id, tab_id, _tab)) =
+            let Some((_session_id, tab_id, tab)) =
                 require_tab(&state, &socket, &data, Some("mkdir"))
             else {
                 return;
@@ -1788,6 +1971,8 @@ pub fn on_connect(socket: SocketRef, state: AppState) {
             let path = as_str(data.get("path"), "");
             match state.sftp.mkdir(&tab_id, path).await {
                 Ok(path) => {
+                    #[cfg(feature = "ldap")]
+                    audit_sftp(&state, &tab, "mkdir", &path, 0, "");
                     let _ = socket.emit(
                         "sftp:mkdir:result",
                         &json!({"tab_id": tab_id, "ok": true, "path": path}),
@@ -1807,10 +1992,10 @@ pub fn on_connect(socket: SocketRef, state: AppState) {
             if !valid_id(session_id) || !valid_id(tab_id) || !valid_id(request_id) {
                 return;
             }
-            if state.sftp.get_checked(tab_id, session_id).is_none() {
+            let Some(tab) = state.sftp.get_checked(tab_id, session_id) else {
                 emit_sftp_error(&socket, tab_id, &SftpError::connection_closed(), Some("mkdir"));
                 return;
-            }
+            };
             let paths: Vec<String> = match data.get("paths") {
                 Some(Value::Array(values)) if !values.is_empty() => values
                     .iter()
@@ -1835,6 +2020,10 @@ pub fn on_connect(socket: SocketRef, state: AppState) {
             }
             match state.sftp.mkdirs(tab_id, &paths).await {
                 Ok(created) => {
+                    #[cfg(feature = "ldap")]
+                    for path in &created {
+                        audit_sftp(&state, &tab, "mkdir", path, 0, "");
+                    }
                     let _ = socket.emit(
                         "sftp:mkdirs:result",
                         &json!({"tab_id": tab_id, "request_id": request_id, "ok": true, "created": created}),
@@ -1859,7 +2048,7 @@ pub fn on_connect(socket: SocketRef, state: AppState) {
     socket.on("sftp:chmod", {
         let state = state.clone();
         async move |socket: SocketRef, Data::<Value>(data)| {
-            let Some((_session_id, tab_id, _tab)) = require_tab(&state, &socket, &data, Some("chmod")) else {
+            let Some((_session_id, tab_id, tab)) = require_tab(&state, &socket, &data, Some("chmod")) else {
                 return;
             };
             let mode = match data.get("mode") {
@@ -1880,6 +2069,8 @@ pub fn on_connect(socket: SocketRef, state: AppState) {
             };
             match state.sftp.chmod(&tab_id, as_str(data.get("path"), ""), mode as u32).await {
                 Ok(path) => {
+                    #[cfg(feature = "ldap")]
+                    audit_sftp(&state, &tab, "chmod", &path, 0, &format!("mode={mode:o}"));
                     let _ = socket.emit(
                         "sftp:chmod:result",
                         &json!({"tab_id": tab_id, "ok": true, "path": path, "mode": mode}),
@@ -1898,7 +2089,7 @@ pub fn on_connect(socket: SocketRef, state: AppState) {
     socket.on("sftp:chown", {
         let state = state.clone();
         async move |socket: SocketRef, Data::<Value>(data)| {
-            let Some((_session_id, tab_id, _tab)) = require_tab(&state, &socket, &data, Some("chown")) else {
+            let Some((_session_id, tab_id, tab)) = require_tab(&state, &socket, &data, Some("chown")) else {
                 return;
             };
             let (uid, gid) = match (data.get("uid"), data.get("gid")) {
@@ -1923,6 +2114,8 @@ pub fn on_connect(socket: SocketRef, state: AppState) {
                 .await
             {
                 Ok(path) => {
+                    #[cfg(feature = "ldap")]
+                    audit_sftp(&state, &tab, "chown", &path, 0, &format!("uid={uid} gid={gid}"));
                     let _ = socket.emit(
                         "sftp:chown:result",
                         &json!({"tab_id": tab_id, "ok": true, "path": path, "uid": uid, "gid": gid}),
@@ -1967,9 +2160,31 @@ pub fn on_connect(socket: SocketRef, state: AppState) {
         }
     });
 
-    socket.on("admin:subscribe", async move |ack: AckSender| {
-        let _ = ack.send(&json!({"ok": false, "code": "admin_required"}));
-    });
+    socket.on(
+        "admin:subscribe",
+        async move |socket: SocketRef, ack: AckSender| {
+            #[cfg(feature = "ldap")]
+            {
+                let admin = socket.req_parts().extensions.get::<AdminState>().cloned();
+                let user = socket.req_parts().extensions.get::<AuthUser>().cloned();
+                if let (Some(admin), Some(user)) = (admin, user)
+                    && admin.is_admin(&user.username)
+                {
+                    let mut events = admin.subscribe();
+                    let _ = ack.send(&json!({"ok": true}));
+                    tokio::spawn(async move {
+                        while let Ok(event) = events.recv().await {
+                            if socket.emit("admin:event", &event).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    return;
+                }
+            }
+            let _ = ack.send(&json!({"ok": false, "code": "admin_required"}));
+        },
+    );
     socket.on("admin:unsubscribe", async move |ack: AckSender| {
         let _ = ack.send(&json!({"ok": true}));
     });

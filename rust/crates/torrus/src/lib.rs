@@ -7,6 +7,8 @@
 
 #[cfg(feature = "ldap")]
 pub mod admin;
+#[cfg(feature = "ldap")]
+pub mod audit;
 pub mod config;
 pub mod error;
 pub mod hostkeys;
@@ -17,6 +19,8 @@ pub mod output;
 pub mod session;
 pub mod sftp;
 pub mod ssh_config;
+#[cfg(feature = "ldap")]
+pub mod trusted_auth;
 pub mod upload;
 pub mod util;
 pub mod web;
@@ -45,9 +49,18 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
     #[cfg(feature = "ldap")]
     let ldap_auth = ldap::build_auth(&mut config)?;
     #[cfg(feature = "ldap")]
-    let admin_state = ldap_auth
-        .as_ref()
-        .map(|auth| crate::admin::AdminState::new(&config, auth.clone()));
+    let trusted_auth = if ldap_auth.is_some() {
+        if !config.trusted_auth_proxies.is_empty() {
+            tracing::warn!("embedded LDAP is configured; --trusted-auth-proxy is ignored");
+        }
+        None
+    } else {
+        crate::trusted_auth::TrustedAuthState::from_config(&config)?
+    };
+    #[cfg(feature = "ldap")]
+    let admin_state = Some(crate::admin::AdminState::new(&config, ldap_auth.clone()));
+    #[cfg(feature = "ldap")]
+    let audit = crate::audit::AuditStore::open(None)?;
     let config = Arc::new(config);
     let store = Arc::new(HostKeyStore::new(
         config.known_hosts.clone(),
@@ -64,13 +77,20 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
     let sftp = SftpManager::new(config.clone());
     let sessions = SessionManager::new(config.clone(), store);
     sessions.set_sftp_manager(&sftp);
+    #[cfg(feature = "ldap")]
+    sessions.set_audit(&audit);
     let uploads = UploadStore::new(config.clone(), sftp.clone());
-    let state = AppState::new(
+    #[allow(unused_mut)]
+    let mut state = AppState::new(
         config.clone(),
         sessions.clone(),
         sftp.clone(),
         uploads.clone(),
     );
+    #[cfg(feature = "ldap")]
+    {
+        state = state.with_audit(audit.clone());
+    }
 
     io.ns("/", {
         let state = state.clone();
@@ -83,6 +103,15 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
     #[cfg(feature = "ldap")]
     let app = if let Some(admin) = admin_state {
         app.layer(axum::Extension(admin))
+    } else {
+        app
+    };
+    #[cfg(feature = "ldap")]
+    let app = if let Some(trusted) = trusted_auth {
+        app.layer(axum::middleware::from_fn_with_state(
+            trusted,
+            crate::trusted_auth::middleware,
+        ))
     } else {
         app
     };
@@ -142,12 +171,12 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
             })?;
         axum_server::bind_rustls(addr, tls)
             .handle(handle)
-            .serve(app.into_make_service())
+            .serve(app.into_make_service_with_connect_info::<SocketAddr>())
             .await
     } else {
         axum_server::bind(addr)
             .handle(handle)
-            .serve(app.into_make_service())
+            .serve(app.into_make_service_with_connect_info::<SocketAddr>())
             .await
     };
     serve_result.context("HTTP server failed")?;

@@ -62,16 +62,18 @@ torrus serve --log-file /var/log/torrus.log
   Prometheus metrics endpoints, graceful shutdown, optional file logging.
 - Optional embedded LDAP authentication with `--features ldap`: login form,
   signed sessions, Basic auth, allowlist or group checks. No LDAP sidecar.
-- LDAP admin console for allowlist policy, users, live sessions, interrupt and
-  kick (`TORRUS_ADMIN_USERS`). Activity and retention await the audit store.
+- LDAP admin console for allowlist policy, users, live sessions, interrupt,
+  kick, and the SQLite terminal/SFTP audit trail with activity, retention, and
+  purge (`TORRUS_ADMIN_USERS`).
+- Trusted reverse-proxy header authentication with peer-CIDR checks; embedded
+  LDAP wins when both sources are configured.
 
 ## Not in this backend
 
-The command/SFTP audit store and trusted-proxy authentication are not part of
-this build yet. The admin console's activity and retention views stay empty
-until the audit store port lands. LDAP requires building with `--features ldap`;
-the default binary fails closed when `--ldap-config` or `TORRUS_LDAP_CONFIG` is
-set rather than silently serving unauthenticated terminals.
+LDAP, the admin console, the audit trail, and trusted-proxy authentication
+require building with `--features ldap`; the default binary fails closed when
+`--ldap-config`, `--trusted-auth-proxy`, or `--require-auth` is set rather than
+silently serving unauthenticated terminals.
 
 Also still ahead: per-web-user SSH keys/quotas (needs the account model),
 ProxyJump/ProxyCommand (explicitly refused for now), port forwarding,

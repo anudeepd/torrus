@@ -20,9 +20,9 @@ path = "src/main.rs"
 
 [features]
 # Keep the shared ldapgate crate linked behind a feature so the default
-# binary stays free of the ldap3/rustls dependency tree. The middleware
-# integration lands separately.
-ldap = ["dep:ldapgate"]
+# binary stays free of the ldap3/rustls dependency tree. The LDAP feature
+# also carries the admin policy store and the SQLite audit store.
+ldap = ["dep:ldapgate", "dep:rusqlite", "dep:chrono"]
 
 [dependencies]
 anyhow = "1"
@@ -43,6 +43,8 @@ mime_guess = "2"
 parking_lot = "0.12"
 percent-encoding = "2"
 rand = "0.9"
+rusqlite = { version = "0.37", features = ["bundled"], optional = true }
+chrono = { version = "0.4", optional = true }
 russh = "0.66"
 russh-sftp = "4.0"
 serde = { version = "1", features = ["derive"] }

@@ -40,8 +40,12 @@ frontend works through ordinary reverse proxies without a special transport.
 - Optional embedded LDAP authentication, built with `--features ldap`: login
   form, signed session cookies, Basic auth for CLI clients, allowlist or group
   checks, and in-process authentication. There is no LDAP sidecar or proxy hop.
-- LDAP admin console for allowlist policy, users, live sessions, interrupt and
-  kick. Set `TORRUS_ADMIN_USERS=alice,bob` in addition to the LDAP config.
+- LDAP admin console for allowlist policy, users, live sessions, interrupt,
+  kick, and the persistent terminal/SFTP audit trail. Set
+  `TORRUS_ADMIN_USERS=alice,bob` in addition to the LDAP config.
+- Trusted reverse-proxy header authentication for deployments where another
+  proxy already authenticates users. The header is accepted only from configured
+  peer CIDRs.
 
 ## Quick start
 
@@ -99,10 +103,30 @@ clients can use HTTP Basic credentials.
 Set `TORRUS_ADMIN_USERS` to a comma-separated list of LDAP usernames to enable
 the admin console. The console manages the allowlist, lists live sessions, and
 can interrupt or kick them. Policy writes are atomic, keep bounded backups, and
-apply to new logins without a restart. When Torrus sits behind a TLS proxy, set
+apply to new logins without a restart. Disabled users persist in a sidecar file,
+and disabling an LDAP identity revokes its cookies and closes its tabs. When Torrus sits behind a TLS proxy, set
 `proxy.secure_cookies: true` and list the proxy in `proxy.trusted_proxies` so
 `X-Forwarded-Proto: https` is trusted. For plain-HTTP development only, set
 `secure_cookies: false`.
+
+The console also exposes the SQLite audit trail: terminal commands, SFTP
+downloads and mutations, uploads, activity filters, retention counts, and purge.
+The database path is `TORRUS_AUDIT_DB`, defaulting to
+`$XDG_DATA_HOME/torrus/audit.db`. Open admin consoles receive live refresh
+events after policy and session actions.
+
+For deployments where a reverse proxy authenticates users, skip LDAP and use
+trusted headers:
+
+```bash
+torrus serve --trusted-auth-proxy 127.0.0.1/32 \
+  --user-header X-Forwarded-User --require-auth
+```
+
+Only a direct peer inside the listed CIDR can supply the header, and the proxy
+must overwrite it. Embedded LDAP wins if both sources are configured. This mode
+also requires `--features ldap`; the default binary fails closed when the flag or
+its environment variables are set.
 
 ## Wheel packaging
 
@@ -216,13 +240,12 @@ screenshots.
 
 ## Current scope
 
-The command/SFTP audit store and trusted-proxy authentication mode are not part
-of this backend yet. The admin console covers LDAP policy, users, live sessions,
-interrupt and kick; its activity and retention views stay empty until the audit
-store port lands. LDAP is available only when Torrus is built with
-`--features ldap`; without that feature, `--ldap-config` and
-`TORRUS_LDAP_CONFIG` fail closed with a clear message instead of serving
-unauthenticated terminals.
+Per-web-user SSH keys and quotas (the account model), ProxyJump/ProxyCommand,
+port forwarding, application-level per-IP throttling, server-side layout sync,
+shell integration/notifications, and HA/session migration are still ahead.
+LDAP, the admin console, the audit trail, and trusted-proxy authentication
+require `--features ldap`; without that feature, the related flags fail closed
+rather than silently serving unauthenticated terminals.
 
 ProxyJump/ProxyCommand, port forwarding, application-level per-IP throttling,
 server-side layout sync, shell integration/notifications, and HA/session

@@ -49,6 +49,15 @@ struct ServeArgs {
     /// LDAPGate-compatible YAML config. Requires the `ldap` feature.
     #[arg(long, env = "TORRUS_LDAP_CONFIG", value_name = "PATH")]
     ldap_config: Option<PathBuf>,
+    /// CIDR of a reverse proxy allowed to supply the authentication header.
+    #[arg(long = "trusted-auth-proxy", value_name = "CIDR")]
+    trusted_auth_proxies: Vec<String>,
+    /// Header carrying the proxy-authenticated username.
+    #[arg(long, value_name = "HEADER")]
+    user_header: Option<String>,
+    /// Reject unauthenticated requests; needs a trusted proxy or LDAP.
+    #[arg(long)]
+    require_auth: bool,
 }
 
 #[tokio::main]
@@ -66,11 +75,28 @@ async fn main() -> anyhow::Result<()> {
                 args.log_file,
             );
             config.ldap_config = args.ldap_config;
+            if !args.trusted_auth_proxies.is_empty() {
+                config.trusted_auth_proxies = args.trusted_auth_proxies;
+            }
+            if let Some(header) = args.user_header {
+                config.auth_user_header = header;
+            }
+            if args.require_auth {
+                config.require_auth = true;
+            }
             #[cfg(not(feature = "ldap"))]
             if config.ldap_config.is_some() {
                 anyhow::bail!(
                     "LDAP authentication is not built in. Rebuild with --features ldap, \
                      or unset --ldap-config / TORRUS_LDAP_CONFIG to continue."
+                );
+            }
+            #[cfg(not(feature = "ldap"))]
+            if !config.trusted_auth_proxies.is_empty() || config.require_auth {
+                anyhow::bail!(
+                    "Trusted-proxy authentication is not built in. Rebuild with \
+                     --features ldap, or unset --trusted-auth-proxy / \
+                     TORRUS_TRUSTED_AUTH_PROXIES and --require-auth to continue."
                 );
             }
             let log_file = config.log_file.clone();
