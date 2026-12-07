@@ -1090,6 +1090,53 @@ proxy:
         serde_json::from_slice(&body).unwrap()
     }
 
+    fn action_uri(action: &str) -> axum::http::Uri {
+        axum::http::Uri::from_static(match action {
+            "kick" => "/api/admin/sessions/test/kick",
+            _ => "/api/admin/sessions/test/interrupt",
+        })
+    }
+
+    async fn interrupt(
+        state: State<AppState>,
+        admin: Extension<AdminState>,
+        user: Option<Extension<AuthUser>>,
+        headers: HeaderMap,
+        path: Path<String>,
+        body: Json<Value>,
+    ) -> Response {
+        super::super::admin_session_action(
+            state,
+            admin,
+            user,
+            headers,
+            path,
+            axum::extract::OriginalUri(action_uri("interrupt")),
+            body,
+        )
+        .await
+    }
+
+    async fn kick(
+        state: State<AppState>,
+        admin: Extension<AdminState>,
+        user: Option<Extension<AuthUser>>,
+        headers: HeaderMap,
+        path: Path<String>,
+        body: Json<Value>,
+    ) -> Response {
+        super::super::admin_session_action(
+            state,
+            admin,
+            user,
+            headers,
+            path,
+            axum::extract::OriginalUri(action_uri("kick")),
+            body,
+        )
+        .await
+    }
+
     #[tokio::test]
     async fn admin_csrf_rejects_missing_and_non_admin_users() {
         let (_dir, admin, _state) = fixture();
@@ -1309,7 +1356,7 @@ proxy:
         let (_dir, admin, state) = fixture();
         let headers = csrf_headers(&admin, "alice");
 
-        let missing = super::super::admin_interrupt(
+        let missing = interrupt(
             State(state.clone()),
             Extension(admin.clone()),
             None,
@@ -1320,7 +1367,7 @@ proxy:
         .await;
         assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
 
-        let forbidden = super::super::admin_interrupt(
+        let forbidden = interrupt(
             State(state.clone()),
             Extension(admin.clone()),
             Some(Extension(auth_user("alice"))),
@@ -1331,7 +1378,7 @@ proxy:
         .await;
         assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
 
-        let no_generation = super::super::admin_interrupt(
+        let no_generation = interrupt(
             State(state.clone()),
             Extension(admin.clone()),
             Some(Extension(auth_user("alice"))),
@@ -1342,7 +1389,7 @@ proxy:
         .await;
         assert_eq!(no_generation.status(), StatusCode::BAD_REQUEST);
 
-        let unknown = super::super::admin_interrupt(
+        let unknown = interrupt(
             State(state.clone()),
             Extension(admin.clone()),
             Some(Extension(auth_user("alice"))),
@@ -1353,7 +1400,7 @@ proxy:
         .await;
         assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
 
-        let missing = super::super::admin_kick(
+        let missing = kick(
             State(state.clone()),
             Extension(admin.clone()),
             None,
@@ -1364,7 +1411,7 @@ proxy:
         .await;
         assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
 
-        let forbidden = super::super::admin_kick(
+        let forbidden = kick(
             State(state.clone()),
             Extension(admin.clone()),
             Some(Extension(auth_user("alice"))),
@@ -1375,7 +1422,7 @@ proxy:
         .await;
         assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
 
-        let no_generation = super::super::admin_kick(
+        let no_generation = kick(
             State(state.clone()),
             Extension(admin.clone()),
             Some(Extension(auth_user("alice"))),
@@ -1386,7 +1433,7 @@ proxy:
         .await;
         assert_eq!(no_generation.status(), StatusCode::BAD_REQUEST);
 
-        let unknown = super::super::admin_kick(
+        let unknown = kick(
             State(state),
             Extension(admin),
             Some(Extension(auth_user("alice"))),
@@ -1870,7 +1917,7 @@ proxy:
             .seed_info(session_info("stream-a", "bob", 7, 10));
         let headers = csrf_headers(&admin, "alice");
 
-        let mismatch = super::super::admin_interrupt(
+        let mismatch = interrupt(
             State(state.clone()),
             Extension(admin.clone()),
             Some(Extension(auth_user("alice"))),
@@ -1881,7 +1928,7 @@ proxy:
         .await;
         assert_eq!(mismatch.status(), StatusCode::CONFLICT);
 
-        let interrupted = super::super::admin_interrupt(
+        let interrupted = interrupt(
             State(state.clone()),
             Extension(admin.clone()),
             Some(Extension(auth_user("alice"))),
@@ -1895,7 +1942,7 @@ proxy:
         assert_eq!(value["status"], "unknown");
         assert_eq!(value["ok"], false);
 
-        let kicked = super::super::admin_kick(
+        let kicked = kick(
             State(state),
             Extension(admin),
             Some(Extension(auth_user("alice"))),

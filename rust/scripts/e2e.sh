@@ -269,6 +269,11 @@ start_alt_torrus "$ADMIN_PORT" \
 TORRUS_BIN="$PREV_BIN"
 node "$RUST_DIR/scripts/sftp-smoke.mjs" "http://127.0.0.1:$ADMIN_PORT" "$SSH_PORT_A"
 node "$RUST_DIR/scripts/admin-smoke.mjs" "http://127.0.0.1:$ADMIN_PORT" "$SSH_PORT_A"
+stop_mock "$SSH_PORT_A"
+rm -f "$WORK/alt-$ADMIN_PORT-known_hosts"
+start_mock_env "$SSH_PORT_A" "$ROOT" TORRUS_MOCK_CLOSE_SHELL=1
+node "$RUST_DIR/scripts/admin-smoke.mjs" "http://127.0.0.1:$ADMIN_PORT" "$SSH_PORT_A" remote-close
+stop_mock "$SSH_PORT_A"
 stop_pid "$ALT_PID"
 ALT_PID=""
 stop_mock "$SSH_PORT_A"
@@ -782,6 +787,7 @@ stop_pid "$BROWSER_PID"
 echo "tls/browser startup ok"
 
 echo "== security headers =="
+assert_torrus "security headers"
 curl -fsS -D "$WORK/headers" -o "$WORK/index.html" "http://127.0.0.1:$WEB_PORT/"
 grep -qi 'content-security-policy:' "$WORK/headers"
 grep -qi 'x-frame-options: DENY' "$WORK/headers"

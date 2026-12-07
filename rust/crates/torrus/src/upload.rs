@@ -406,36 +406,30 @@ impl UploadStore {
         .into_response()
     }
 
-    /// Destination and size for a still-active upload, used by the audit trail.
-    #[cfg(feature = "ldap")]
-    pub fn audit_info(&self, id: &str) -> Option<(String, String, u64)> {
-        self.sessions.get(id).map(|session| {
-            (
-                session.tab_id.clone(),
-                session.destination.clone(),
-                session.size,
-            )
-        })
-    }
-
     pub(crate) async fn complete(
         &self,
         Path(id): Path<String>,
         Query(params): Query<std::collections::HashMap<String, String>>,
-    ) -> Response {
+    ) -> (Response, Option<(String, String, u64)>) {
         let Some(session) = self.lookup(&id, &params) else {
-            return error(
-                StatusCode::NOT_FOUND,
-                "upload_not_found",
-                "Upload session not found.",
+            return (
+                error(
+                    StatusCode::NOT_FOUND,
+                    "upload_not_found",
+                    "Upload session not found.",
+                ),
+                None,
             );
         };
         let mut guard = session.file.lock().await;
         let Some(mut file) = guard.take() else {
-            return error(
-                StatusCode::CONFLICT,
-                "upload_closing",
-                "Upload session is closing.",
+            return (
+                error(
+                    StatusCode::CONFLICT,
+                    "upload_closing",
+                    "Upload session is closing.",
+                ),
+                None,
             );
         };
         // Give a concurrent cancel a scheduling point after the file is
@@ -443,29 +437,38 @@ impl UploadStore {
         tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         if session.closing.swap(true, Ordering::AcqRel) {
             *guard = Some(file);
-            return error(
-                StatusCode::CONFLICT,
-                "upload_closing",
-                "Upload session is closing.",
+            return (
+                error(
+                    StatusCode::CONFLICT,
+                    "upload_closing",
+                    "Upload session is closing.",
+                ),
+                None,
             );
         }
         let ranges = session.ranges.lock().await.clone();
         if !ranges.covers(session.size) {
             *guard = Some(file);
             session.closing.store(false, Ordering::Release);
-            return error(
-                StatusCode::BAD_REQUEST,
-                "upload_incomplete",
-                format!(
-                    "Upload incomplete, missing ranges: {:?}",
-                    ranges.missing(session.size)
+            return (
+                error(
+                    StatusCode::BAD_REQUEST,
+                    "upload_incomplete",
+                    format!(
+                        "Upload incomplete, missing ranges: {:?}",
+                        ranges.missing(session.size)
+                    ),
                 ),
+                None,
             );
         }
         if let Err(err) = file.sync_all().await {
             *guard = Some(file);
             session.closing.store(false, Ordering::Release);
-            return sftp_error(SftpError::failed(format!("Upload finalize failed: {err}")));
+            return (
+                sftp_error(SftpError::failed(format!("Upload finalize failed: {err}"))),
+                None,
+            );
         }
         let _ = file.shutdown().await;
         drop(file);
@@ -474,13 +477,17 @@ impl UploadStore {
         if let Err(err) = publish(&session).await {
             self.abort_session(&session).await;
             self.sessions.remove(&id);
-            return sftp_error(err);
+            return (sftp_error(err), None);
         }
         self.sessions.remove(&id);
         let _ = session.client.close().await;
         let resolved = session.resolved.clone();
         let size = session.size;
-        Json(json!({"path": resolved, "size": size})).into_response()
+        let audit = (session.tab_id.clone(), session.destination.clone(), size);
+        (
+            Json(json!({"path": resolved, "size": size})).into_response(),
+            Some(audit),
+        )
     }
 
     pub(crate) async fn cancel(

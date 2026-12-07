@@ -175,3 +175,12 @@ async fn missing_tabs_return_stable_errors() {
         "CONNECTION_CLOSED"
     );
 }
+
+#[test]
+fn error_helpers_map_transport_failures() {
+    assert_eq!(sftp_connection_closed(()).code, "CONNECTION_CLOSED");
+    assert!(!sftp_protocol_error("boom").message.is_empty());
+    assert_eq!(sftp_handshake_error("boom").code, "TRANSFER_FAILED");
+    let path = sftp_path_error::<&str>("/x")("boom");
+    assert!(!path.message.is_empty());
+}

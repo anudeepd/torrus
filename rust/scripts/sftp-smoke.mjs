@@ -456,6 +456,34 @@ const main = async () => {
   )
   assert(activePut.response.ok, `active upload put failed ${activePut.text}`)
 
+  const closedTab = 'closed-tab'
+  const closedOpen = waitFor('sftp:open:result', p => p.tab_id === closedTab)
+  socket.emit('sftp:open', { session_id, tab_id: closedTab, source_tab_id, path: '.' })
+  assert((await closedOpen).ok === true, 'closed-tab open failed')
+  const closeInit = await request(
+    `/_upload/init?session_id=${session_id}&tab_id=${closedTab}`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ filename: 'closed-' + suffix + '.bin', size: 4, dir: '.' }),
+    },
+  )
+  assert(closeInit.response.ok, `closed upload init failed ${closeInit.text}`)
+  const closePut = await request(
+    `/_upload/${closeInit.json.upload_id}?session_id=${session_id}&tab_id=${closedTab}&offset=0`,
+    { method: 'PUT', body: 'data' },
+  )
+  assert(closePut.response.ok, `closed upload put failed ${closePut.text}`)
+  const closeResult = waitFor('sftp:close:result', p => p.tab_id === closedTab)
+  socket.emit('sftp:close', { session_id, tab_id: closedTab })
+  assert((await closeResult).ok === true, 'closed-tab close failed')
+  const closeComplete = await request(
+    `/_upload/${closeInit.json.upload_id}/complete?session_id=${session_id}&tab_id=${closedTab}`,
+    { method: 'POST' },
+  )
+  assert(closeComplete.response.ok, `closed upload complete failed ${closeComplete.text}`)
+  console.log('upload complete after tab close ok')
+
   socket.emit('sftp:close', { session_id, tab_id })
   socket.emit('ssh:disconnect', { session_id, tab_id: source_tab_id })
   await waitFor('ssh:closed', p => p.tab_id === source_tab_id)

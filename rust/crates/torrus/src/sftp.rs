@@ -93,6 +93,22 @@ impl SftpTab {
     }
 }
 
+fn sftp_protocol_error(err: impl std::fmt::Display) -> SftpError {
+    map_sftp_error(err, "")
+}
+
+fn sftp_handshake_error(err: impl std::fmt::Display) -> SftpError {
+    SftpError::failed(err.to_string())
+}
+
+fn sftp_connection_closed<T>(_: T) -> SftpError {
+    SftpError::connection_closed()
+}
+
+fn sftp_path_error<E: std::fmt::Display>(path: &str) -> impl FnOnce(E) -> SftpError + '_ {
+    move |err| map_sftp_error(err, path)
+}
+
 pub struct SftpManager {
     config: Arc<Config>,
     tabs: DashMap<String, Arc<SftpTab>>,
@@ -211,14 +227,14 @@ impl SftpManager {
         let channel = session
             .open_channel()
             .await
-            .map_err(|_| SftpError::connection_closed())?;
+            .map_err(sftp_connection_closed)?;
         channel
             .request_subsystem(true, "sftp")
             .await
-            .map_err(|err| map_sftp_error(err, ""))?;
+            .map_err(sftp_protocol_error)?;
         let client = SftpSession::new_with_config(channel.into_stream(), client_config())
             .await
-            .map_err(|err| SftpError::failed(err.to_string()))?;
+            .map_err(sftp_handshake_error)?;
         Ok(Arc::new(client))
     }
 
@@ -271,7 +287,7 @@ impl SftpManager {
         let resolved = tab.resolve(path);
         let entries = build_listing(&tab, &resolved)
             .await
-            .map_err(|err| map_sftp_error(err, &resolved))?;
+            .map_err(sftp_path_error(&resolved))?;
         *tab.cwd.write() = resolved.clone();
         Ok(Listing {
             ok: true,
@@ -296,7 +312,7 @@ impl SftpManager {
             .client
             .metadata(&resolved)
             .await
-            .map_err(|err| map_sftp_error(err, &resolved))?;
+            .map_err(sftp_path_error(&resolved))?;
         if metadata.is_dir() {
             return Err(SftpError::failed(format!(
                 "Cannot download directory: {resolved}"
@@ -315,12 +331,12 @@ impl SftpManager {
             .client
             .open(&resolved)
             .await
-            .map_err(|err| map_sftp_error(err, &resolved))?;
+            .map_err(sftp_path_error(&resolved))?;
         let mut data = Vec::with_capacity(size as usize);
         file.take(self.config.sftp_inline_max)
             .read_to_end(&mut data)
             .await
-            .map_err(|err| map_sftp_error(err, &resolved))?;
+            .map_err(sftp_path_error(&resolved))?;
         Ok(InlineDownload {
             name: basename(&resolved),
             path: resolved,
@@ -344,7 +360,7 @@ impl SftpManager {
             .client
             .metadata(&resolved)
             .await
-            .map_err(|err| map_sftp_error(err, &resolved))?;
+            .map_err(sftp_path_error(&resolved))?;
         if metadata.is_dir() {
             return Err(SftpError::failed(format!(
                 "Cannot download directory: {resolved}"
@@ -354,7 +370,7 @@ impl SftpManager {
             .client
             .open(&resolved)
             .await
-            .map_err(|err| map_sftp_error(err, &resolved))?;
+            .map_err(sftp_path_error(&resolved))?;
         Ok((file, metadata.size.unwrap_or(0), basename(&resolved)))
     }
 
@@ -383,12 +399,12 @@ impl SftpManager {
                 .client
                 .canonicalize(&resolved)
                 .await
-                .map_err(|err| map_sftp_error(err, &resolved))?;
+                .map_err(sftp_path_error(&resolved))?;
             let metadata = tab
                 .client
                 .metadata(&canonical)
                 .await
-                .map_err(|err| map_sftp_error(err, &canonical))?;
+                .map_err(sftp_path_error(&canonical))?;
             if metadata.is_dir() {
                 let top = basename(&canonical);
                 walk_directory(
@@ -452,7 +468,7 @@ impl SftpManager {
             .client
             .symlink_metadata(&resolved)
             .await
-            .map_err(|err| map_sftp_error(err, &resolved))?;
+            .map_err(sftp_path_error(&resolved))?;
         if metadata.is_dir() {
             if let Err(err) = tab.client.remove_dir(&resolved).await {
                 let mapped = map_sftp_error(err, &resolved);
@@ -469,7 +485,7 @@ impl SftpManager {
             tab.client
                 .remove_file(&resolved)
                 .await
-                .map_err(|err| map_sftp_error(err, &resolved))?;
+                .map_err(sftp_path_error(&resolved))?;
         }
         Ok(resolved)
     }
@@ -489,7 +505,7 @@ impl SftpManager {
         tab.client
             .rename(&old_resolved, &new_resolved)
             .await
-            .map_err(|err| map_sftp_error(err, &old_resolved))?;
+            .map_err(sftp_path_error(&old_resolved))?;
         Ok((old_resolved, new_resolved))
     }
 
@@ -502,7 +518,7 @@ impl SftpManager {
         tab.client
             .create_dir(&resolved)
             .await
-            .map_err(|err| map_sftp_error(err, &resolved))?;
+            .map_err(sftp_path_error(&resolved))?;
         Ok(resolved)
     }
 
@@ -525,7 +541,7 @@ impl SftpManager {
                 tab.client
                     .create_dir(&ancestor)
                     .await
-                    .map_err(|err| map_sftp_error(err, &ancestor))?;
+                    .map_err(sftp_path_error(&ancestor))?;
                 created.push(ancestor);
             }
         }
@@ -547,7 +563,7 @@ impl SftpManager {
         tab.client
             .set_metadata(&resolved, attrs)
             .await
-            .map_err(|err| map_sftp_error(err, &resolved))?;
+            .map_err(sftp_path_error(&resolved))?;
         Ok(resolved)
     }
 
@@ -571,7 +587,7 @@ impl SftpManager {
         tab.client
             .set_metadata(&resolved, attrs)
             .await
-            .map_err(|err| map_sftp_error(err, &resolved))?;
+            .map_err(sftp_path_error(&resolved))?;
         Ok(resolved)
     }
 
@@ -632,20 +648,20 @@ impl SftpManager {
             .ssh_handle
             .channel_open_session()
             .await
-            .map_err(|_| SftpError::connection_closed())?;
+            .map_err(sftp_connection_closed)?;
         channel
             .request_subsystem(true, "sftp")
             .await
-            .map_err(|err| map_sftp_error(err, ""))?;
+            .map_err(sftp_protocol_error)?;
         let client = Arc::new(
             SftpSession::new_with_config(channel.into_stream(), client_config())
                 .await
-                .map_err(|err| SftpError::failed(err.to_string()))?,
+                .map_err(sftp_handshake_error)?,
         );
         client
             .metadata(directory)
             .await
-            .map_err(|err| map_sftp_error(err, directory))?;
+            .map_err(sftp_path_error(directory))?;
         let staging = join(directory, &staging_name(filename, upload_id));
         let destination = join(directory, filename);
         let file = client
@@ -654,7 +670,7 @@ impl SftpManager {
                 OpenFlags::CREATE | OpenFlags::WRITE | OpenFlags::TRUNCATE,
             )
             .await
-            .map_err(|err| map_sftp_error(err, &staging))?;
+            .map_err(sftp_path_error(&staging))?;
         Ok((client, file, staging, destination))
     }
 }
@@ -779,7 +795,7 @@ async fn walk_directory(
             .client
             .read_dir(&dir)
             .await
-            .map_err(|err| map_sftp_error(err, &dir))?;
+            .map_err(sftp_path_error(&dir))?;
         for entry in entries {
             let name = entry.file_name();
             if is_staging_name(&name) {

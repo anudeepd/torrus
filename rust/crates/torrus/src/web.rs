@@ -39,6 +39,8 @@ use crate::sftp::{SftpManager, SftpTab, attachment_disposition};
 use crate::upload::UploadStore;
 use crate::util::{as_str, as_u64, random_token, valid_id};
 #[cfg(feature = "ldap")]
+use axum::extract::OriginalUri;
+#[cfg(feature = "ldap")]
 use ldapgate::AuthUser;
 
 static ASSETS: Dir<'static> = include_dir!("$CARGO_MANIFEST_DIR/../../static");
@@ -174,11 +176,11 @@ pub fn router(state: AppState, io_layer: SocketIoLayer) -> Router {
             .route("/api/admin/sessions", get(admin_sessions))
             .route(
                 "/api/admin/sessions/{session_instance_id}/interrupt",
-                post(admin_interrupt),
+                post(admin_session_action),
             )
             .route(
                 "/api/admin/sessions/{session_instance_id}/kick",
-                post(admin_kick),
+                post(admin_session_action),
             )
             .route("/api/admin/activity", get(admin_activity))
             .route("/api/admin/retention", get(admin_retention))
@@ -533,12 +535,13 @@ fn interrupt_status(result: crate::session::InterruptResult) -> (&'static str, b
 }
 
 #[cfg(feature = "ldap")]
-async fn admin_interrupt(
+async fn admin_session_action(
     State(state): State<AppState>,
     Extension(admin): Extension<AdminState>,
     user: Option<Extension<AuthUser>>,
     headers: HeaderMap,
     Path(session_instance_id): Path<String>,
+    OriginalUri(uri): OriginalUri,
     Json(body): Json<Value>,
 ) -> Response {
     let (key, generation) = admin_session!(
@@ -549,6 +552,15 @@ async fn admin_interrupt(
         &session_instance_id,
         &body
     );
+    if uri.path().ends_with("/kick") {
+        state
+            .sessions
+            .close_session(&key, "Closed by an administrator.")
+            .await;
+        let payload = json!({"ok": true, "status": "closed", "generation": generation});
+        admin.publish("kick", payload.clone());
+        return Json(payload).into_response();
+    }
     let (status, ok) = interrupt_status(state.sessions.interrupt(&key).await);
     let payload = json!({
         "ok": ok,
@@ -556,32 +568,6 @@ async fn admin_interrupt(
         "generation": generation,
     });
     admin.publish("interrupt", payload.clone());
-    Json(payload).into_response()
-}
-
-#[cfg(feature = "ldap")]
-async fn admin_kick(
-    State(state): State<AppState>,
-    Extension(admin): Extension<AdminState>,
-    user: Option<Extension<AuthUser>>,
-    headers: HeaderMap,
-    Path(session_instance_id): Path<String>,
-    Json(body): Json<Value>,
-) -> Response {
-    let (key, generation) = admin_session!(
-        &state,
-        &admin,
-        user.as_ref().map(|Extension(user)| user),
-        &headers,
-        &session_instance_id,
-        &body
-    );
-    state
-        .sessions
-        .close_session(&key, "Closed by an administrator.")
-        .await;
-    let payload = json!({"ok": true, "status": "closed", "generation": generation});
-    admin.publish("kick", payload.clone());
     Json(payload).into_response()
 }
 
@@ -971,26 +957,25 @@ async fn upload_complete(
     Path(id): Path<String>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    #[cfg(feature = "ldap")]
-    let audit = state.uploads.audit_info(&id);
-    let download = state
+    let (download, _audit) = state
         .uploads
         .complete(Path(id.clone()), Query(params.clone()))
         .await;
     #[cfg(feature = "ldap")]
-    if download.status() == StatusCode::OK
-        && let Some((tab_id, destination, size)) = audit
-        && let Some(tab) = state.sftp.get(&tab_id)
-    {
-        audit_sftp(
-            &state,
-            &tab.session_id,
-            &tab.source_tab_id,
-            "upload",
-            &destination,
-            size,
-            "",
-        );
+    if download.status() == StatusCode::OK {
+        let (tab_id, destination, size) =
+            _audit.expect("successful completion returns audit metadata");
+        if let Some(tab) = state.sftp.get(&tab_id) {
+            audit_sftp(
+                &state,
+                &tab.session_id,
+                &tab.source_tab_id,
+                "upload",
+                &destination,
+                size,
+                "",
+            );
+        }
     }
     download
 }
@@ -1618,6 +1603,14 @@ async fn forward_admin_events(
             break;
         }
     }
+}
+
+#[cfg(feature = "ldap")]
+async fn forward_admin_events_to_socket(
+    socket: SocketRef,
+    events: tokio::sync::broadcast::Receiver<Value>,
+) {
+    forward_admin_events(events, |event| socket.emit("admin:event", event).is_ok()).await;
 }
 
 pub fn on_connect(socket: SocketRef, state: AppState) {
@@ -2291,12 +2284,7 @@ pub fn on_connect(socket: SocketRef, state: AppState) {
                 {
                     let events = admin.subscribe();
                     let _ = ack.send(&json!({"ok": true}));
-                    tokio::spawn(async move {
-                        forward_admin_events(events, |event| {
-                            _socket.emit("admin:event", event).is_ok()
-                        })
-                        .await;
-                    });
+                    tokio::spawn(forward_admin_events_to_socket(_socket, events));
                     return;
                 }
             }

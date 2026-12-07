@@ -50,6 +50,7 @@ jobs:
           cargo +nightly test --lib --bins --tests
           cargo +nightly build --features ldap
           cp target/debug/torrus target/debug/torrus-ldap
+          touch crates/torrus/src/lib.rs
           cargo +nightly build
           cargo +nightly build -p torrus --example mock_ssh
           bash scripts/e2e.sh
