@@ -484,6 +484,16 @@ fn admin_session_request(
 }
 
 #[cfg(feature = "ldap")]
+macro_rules! admin_session {
+    ($state:expr, $admin:expr, $user:expr, $headers:expr, $id:expr, $body:expr) => {
+        match admin_session_request($state, $admin, $user, $headers, $id, $body) {
+            Ok(value) => value,
+            Err(response) => return response,
+        }
+    };
+}
+
+#[cfg(feature = "ldap")]
 fn admin_session_body(
     sessions: &[SessionInfo],
     session_instance_id: &str,
@@ -531,17 +541,14 @@ async fn admin_interrupt(
     Path(session_instance_id): Path<String>,
     Json(body): Json<Value>,
 ) -> Response {
-    let (key, generation) = match admin_session_request(
+    let (key, generation) = admin_session!(
         &state,
         &admin,
         user.as_ref().map(|Extension(user)| user),
         &headers,
         &session_instance_id,
-        &body,
-    ) {
-        Ok(value) => value,
-        Err(response) => return response,
-    };
+        &body
+    );
     let (status, ok) = interrupt_status(state.sessions.interrupt(&key).await);
     let payload = json!({
         "ok": ok,
@@ -561,17 +568,14 @@ async fn admin_kick(
     Path(session_instance_id): Path<String>,
     Json(body): Json<Value>,
 ) -> Response {
-    let (key, generation) = match admin_session_request(
+    let (key, generation) = admin_session!(
         &state,
         &admin,
         user.as_ref().map(|Extension(user)| user),
         &headers,
         &session_instance_id,
-        &body,
-    ) {
-        Ok(value) => value,
-        Err(response) => return response,
-    };
+        &body
+    );
     state
         .sessions
         .close_session(&key, "Closed by an administrator.")
