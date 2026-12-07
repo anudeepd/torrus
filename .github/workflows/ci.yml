@@ -88,10 +88,12 @@ jobs:
       - uses: PyO3/maturin-action@v1
         with:
           command: build
-          args: --release --features ldap --manifest-path rust/crates/torrus/Cargo.toml --out dist
+          args: --release --manifest-path rust/crates/torrus/Cargo.toml --out dist
           manylinux: auto
       - name: Smoke-test wheel
-        run: python3 scripts/smoke_wheel.py dist --ldap
+        run: node scripts/smoke-wheel.mjs dist
+      - name: Smoke-test LDAP wheel
+        run: node scripts/smoke-wheel.mjs dist --ldap
       - uses: actions/upload-artifact@v4
         with:
           name: torrus-wheel

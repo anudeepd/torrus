@@ -51,7 +51,8 @@ $(WHEEL_VENV)/bin/maturin:
 # Install the wheel in a throwaway venv and exercise the real binary, including
 # the LDAP login path.
 install-smoke: wheel
-	python3 scripts/smoke_wheel.py dist --ldap
+	node scripts/smoke-wheel.mjs dist
+	node scripts/smoke-wheel.mjs dist --ldap
 
 clean:
 	cd rust && cargo clean
