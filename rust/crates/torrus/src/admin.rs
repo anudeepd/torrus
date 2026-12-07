@@ -5,8 +5,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use tokio::sync::broadcast;
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -24,10 +27,14 @@ pub struct AdminState {
 struct Inner {
     policy_path: Option<PathBuf>,
     admin_users: Vec<String>,
-    auth: ldapgate::AuthState,
+    auth: Option<ldapgate::AuthState>,
+    tls: bool,
     policy_lock: Mutex<()>,
     csrf: Mutex<HashMap<String, (String, Instant)>>,
     disabled: Mutex<HashSet<String>>,
+    disabled_path: Option<PathBuf>,
+    events: broadcast::Sender<Value>,
+    sequence: AtomicU64,
 }
 
 #[derive(Debug, Clone)]
@@ -89,17 +96,39 @@ impl From<serde_yaml::Error> for PolicyError {
 }
 
 impl AdminState {
-    pub fn new(config: &Config, auth: ldapgate::AuthState) -> Self {
+    pub fn new(config: &Config, auth: Option<ldapgate::AuthState>) -> Self {
+        let (events, _) = broadcast::channel(256);
+        let disabled_path = config.ldap_config.as_deref().map(sidecar_path);
+        let disabled = load_disabled(disabled_path.as_deref());
         Self {
             inner: Arc::new(Inner {
                 policy_path: config.ldap_config.clone(),
                 admin_users: config.admin_users.clone(),
                 auth,
+                tls: config.tls_cert.is_some(),
                 policy_lock: Mutex::new(()),
                 csrf: Mutex::new(HashMap::new()),
-                disabled: Mutex::new(HashSet::new()),
+                disabled: Mutex::new(disabled),
+                disabled_path,
+                events,
+                sequence: AtomicU64::new(0),
             }),
         }
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<Value> {
+        self.inner.events.subscribe()
+    }
+
+    pub fn publish(&self, kind: &str, data: Value) {
+        let sequence = self.inner.sequence.fetch_add(1, Ordering::Relaxed) + 1;
+        let _ = self.inner.events.send(json!({
+            "epoch": "torrus",
+            "sequence": sequence,
+            "kind": kind,
+            "data": data,
+            "observed_at": unix_now(),
+        }));
     }
 
     pub fn is_admin(&self, username: &str) -> bool {
@@ -123,6 +152,11 @@ impl AdminState {
         expected_fingerprint: Option<&str>,
     ) -> Result<PolicyMutation, PolicyError> {
         let path = self.policy_path()?;
+        let Some(auth) = self.inner.auth.as_ref() else {
+            return Err(PolicyError::Unavailable(
+                "LDAP policy mutation requires --ldap-config".to_string(),
+            ));
+        };
         let _guard =
             self.inner.policy_lock.lock().map_err(|_| {
                 PolicyError::Unavailable("LDAP policy lock is poisoned".to_string())
@@ -145,18 +179,8 @@ impl AdminState {
             {
                 allowed.push(username.trim().to_string());
             }
-            self.inner
-                .disabled
-                .lock()
-                .map_err(|_| PolicyError::Unavailable("LDAP policy lock is poisoned".to_string()))?
-                .remove(&folded);
         } else {
             allowed.retain(|user| user.to_ascii_lowercase() != folded);
-            self.inner
-                .disabled
-                .lock()
-                .map_err(|_| PolicyError::Unavailable("LDAP policy lock is poisoned".to_string()))?
-                .insert(folded.clone());
         }
         set_allowed_users(&mut document, &allowed)?;
         let rendered = serde_yaml::to_string(&document).map_err(|error| {
@@ -177,12 +201,13 @@ impl AdminState {
         restrict_permissions(&temp)?;
         std::fs::rename(&temp, path)?;
         prune_backups(path);
-        if let Err(error) = self.inner.auth.replace_allowed_users(&allowed) {
+        if let Err(error) = auth.replace_allowed_users(&allowed) {
             std::fs::write(path, &raw)?;
             return Err(PolicyError::Unavailable(format!(
                 "LDAP configuration could not be applied live: {error}"
             )));
         }
+        self.set_disabled(&folded, !enabled);
         Ok(PolicyMutation {
             fingerprint: fingerprint(rendered.as_bytes()),
             backup_id,
@@ -214,7 +239,48 @@ impl AdminState {
     }
 
     pub fn secure_cookies(&self) -> bool {
-        self.inner.auth.config().proxy.secure_cookies
+        self.inner
+            .auth
+            .as_ref()
+            .map(|auth| auth.config().proxy.secure_cookies)
+            .unwrap_or(self.inner.tls)
+    }
+
+    /// Revoke every LDAP session for a disabled identity. Returns the number of
+    /// tracked sessions that were invalidated.
+    pub fn revoke_user(&self, username: &str) -> usize {
+        self.inner
+            .auth
+            .as_ref()
+            .map(|auth| auth.sessions().revoke_user(username))
+            .unwrap_or(0)
+    }
+
+    /// Clear a pending user-wide revocation after re-enabling an identity.
+    pub fn restore_user(&self, username: &str) {
+        if let Some(auth) = &self.inner.auth {
+            auth.sessions().clear_user_revocation(username);
+        }
+    }
+
+    pub fn admin_usernames(&self) -> &[String] {
+        &self.inner.admin_users
+    }
+
+    fn set_disabled(&self, username: &str, disabled: bool) {
+        let Ok(mut users) = self.inner.disabled.lock() else {
+            return;
+        };
+        if disabled {
+            users.insert(username.to_string());
+        } else {
+            users.remove(username);
+        }
+        if let Some(path) = &self.inner.disabled_path
+            && let Err(error) = save_disabled(path, &users)
+        {
+            tracing::warn!(%error, "persisting disabled LDAP users failed");
+        }
     }
 
     pub fn disabled_users(&self) -> HashSet<String> {
@@ -230,6 +296,49 @@ impl AdminState {
             PolicyError::Unavailable("LDAP configuration path is not configured".to_string())
         })
     }
+}
+
+fn sidecar_path(path: &Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .unwrap_or_default();
+    path.with_file_name(format!("{name}.disabled.json"))
+}
+
+fn load_disabled(path: Option<&Path>) -> HashSet<String> {
+    let Some(path) = path else {
+        return HashSet::new();
+    };
+    let Ok(raw) = std::fs::read(path) else {
+        return HashSet::new();
+    };
+    serde_json::from_slice::<Vec<String>>(&raw)
+        .map(|users| {
+            users
+                .into_iter()
+                .map(|user| user.trim().to_ascii_lowercase())
+                .filter(|user| !user.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn save_disabled(path: &Path, users: &HashSet<String>) -> std::io::Result<()> {
+    let mut list: Vec<&String> = users.iter().collect();
+    list.sort();
+    let json = serde_json::to_vec(&list).map_err(std::io::Error::other)?;
+    let temp = path.with_file_name(format!(
+        ".{}.{}",
+        path.file_name()
+            .map(|name| name.to_string_lossy())
+            .unwrap_or_default(),
+        std::process::id()
+    ));
+    std::fs::write(&temp, json)?;
+    restrict_permissions(&temp)?;
+    std::fs::rename(&temp, path)?;
+    Ok(())
 }
 
 fn read_policy(path: &Path) -> Result<(Vec<u8>, serde_yaml::Value), PolicyError> {

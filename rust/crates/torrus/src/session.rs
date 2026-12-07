@@ -113,6 +113,8 @@ pub struct Session {
     input_tx: mpsc::Sender<Bytes>,
     control_tx: mpsc::Sender<ControlRequest>,
     attached: RwLock<HashMap<String, SocketRef>>,
+    #[cfg(feature = "ldap")]
+    audit: Option<Arc<crate::audit::AuditStore>>,
     reader_abort: std::sync::OnceLock<AbortHandle>,
     writer_abort: std::sync::OnceLock<AbortHandle>,
     closed_tx: tokio::sync::watch::Sender<()>,
@@ -230,6 +232,10 @@ impl Session {
 
     async fn publish(&self, data: Bytes) {
         self.touch();
+        #[cfg(feature = "ldap")]
+        if let Some(audit) = &self.audit {
+            audit.observe_output(&self.key.session_id, &self.key.tab_id, &data);
+        }
         if let Some(capture) = &self.capture {
             capture.lock().process(&data);
         }
@@ -561,6 +567,8 @@ pub struct SessionManager {
     sid_map: DashMap<String, HashSet<SessionKey>>,
     generation: AtomicU64,
     sftp: std::sync::OnceLock<Arc<SftpManager>>,
+    #[cfg(feature = "ldap")]
+    audit: std::sync::OnceLock<Arc<crate::audit::AuditStore>>,
     permits: Arc<Semaphore>,
     events: broadcast::Sender<SessionEvent>,
     sessions_file: std::path::PathBuf,
@@ -582,6 +590,8 @@ impl SessionManager {
             sid_map: DashMap::new(),
             generation: AtomicU64::new(1),
             sftp: std::sync::OnceLock::new(),
+            #[cfg(feature = "ldap")]
+            audit: std::sync::OnceLock::new(),
             permits,
             events,
             sessions_file,
@@ -593,6 +603,18 @@ impl SessionManager {
 
     pub fn set_sftp_manager(&self, sftp: &Arc<SftpManager>) {
         let _ = self.sftp.set(sftp.clone());
+    }
+
+    #[cfg(feature = "ldap")]
+    pub fn set_audit(&self, audit: &Arc<crate::audit::AuditStore>) {
+        let _ = self.audit.set(audit.clone());
+    }
+
+    #[cfg(feature = "ldap")]
+    fn forget_audit(&self, session: &Session) {
+        if let Some(audit) = self.audit.get() {
+            audit.forget(&session.key.session_id, &session.key.tab_id);
+        }
     }
 
     pub fn active_count(&self) -> usize {
@@ -1022,6 +1044,8 @@ impl SessionManager {
             input_tx,
             control_tx,
             attached: RwLock::new(HashMap::new()),
+            #[cfg(feature = "ldap")]
+            audit: self.audit.get().cloned(),
             reader_abort: std::sync::OnceLock::new(),
             writer_abort: std::sync::OnceLock::new(),
             closed_tx,
@@ -1090,6 +1114,8 @@ impl SessionManager {
             let _ = socket.emit("ssh:closed", &payload);
         }
         self.persist_remove(&session.key).await;
+        #[cfg(feature = "ldap")]
+        self.forget_audit(session);
         self.cleanup_sftp_for_session(session).await;
     }
 
@@ -1109,6 +1135,8 @@ impl SessionManager {
         self.persist_remove(&session.key).await;
         let _ = session.writer.eof().await;
         let _ = session.writer.close().await;
+        #[cfg(feature = "ldap")]
+        self.forget_audit(&session);
         self.cleanup_sftp_for_session(&session).await;
     }
 

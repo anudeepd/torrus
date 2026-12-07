@@ -26,7 +26,7 @@ fn fixture() -> (tempfile::TempDir, PathBuf, AdminState) {
         admin_users: vec!["alice".to_string()],
         ..Config::default()
     };
-    let admin = AdminState::new(&config, auth);
+    let admin = AdminState::new(&config, Some(auth));
     (dir, path, admin)
 }
 
@@ -84,7 +84,7 @@ fn policy_requires_an_allowlist_and_a_real_path() {
         ldap_config: Some(path),
         ..Config::default()
     };
-    let admin = AdminState::new(&config, auth);
+    let admin = AdminState::new(&config, Some(auth));
     assert!(matches!(
         admin.policy_snapshot(),
         Err(PolicyError::Invalid(_))
@@ -96,11 +96,34 @@ fn policy_requires_an_allowlist_and_a_real_path() {
     };
     let ldap = ldapgate::Config::from_yaml(YAML).unwrap();
     let auth = ldapgate::AuthState::from_config(ldap).unwrap();
-    let admin = AdminState::new(&config, auth);
+    let admin = AdminState::new(&config, Some(auth));
     assert!(matches!(
         admin.policy_snapshot(),
         Err(PolicyError::Unavailable(_))
     ));
+}
+
+#[test]
+fn disabled_users_survive_a_restart() {
+    let (_dir, path, admin) = fixture();
+    let fingerprint = admin.policy_snapshot().unwrap().fingerprint;
+    admin
+        .policy_mutate("bob", false, Some(&fingerprint))
+        .unwrap();
+    assert!(admin.disabled_users().contains("bob"));
+    assert!(path.with_file_name("ldapgate.yaml.disabled.json").exists());
+
+    let config = Config {
+        ldap_config: Some(path.clone()),
+        admin_users: vec!["alice".to_string()],
+        ..Config::default()
+    };
+    let ldap = ldapgate::Config::from_path(&path).unwrap();
+    let auth = ldapgate::AuthState::from_config(ldap).unwrap();
+    let reloaded = AdminState::new(&config, Some(auth));
+    assert!(reloaded.disabled_users().contains("bob"));
+    assert!(reloaded.is_admin("alice"));
+    assert_eq!(reloaded.admin_usernames(), ["alice"]);
 }
 
 #[test]

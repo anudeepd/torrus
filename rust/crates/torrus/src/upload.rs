@@ -406,6 +406,17 @@ impl UploadStore {
         .into_response()
     }
 
+    /// Destination and size for a still-active upload, used by the audit trail.
+    pub fn audit_info(&self, id: &str) -> Option<(String, String, u64)> {
+        self.sessions.get(id).map(|session| {
+            (
+                session.tab_id.clone(),
+                session.destination.clone(),
+                session.size,
+            )
+        })
+    }
+
     pub(crate) async fn complete(
         &self,
         Path(id): Path<String>,
