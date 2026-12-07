@@ -28,10 +28,11 @@ const normalizeSourcePath = (sourcePath) => {
   }
 
   const normalizedPath = relativePath.split(path.sep).join("/");
-  // Sonar's Rust module is rooted at the Cargo workspace, so Rust report paths
-  // must be relative to rust/ rather than the repository root.
-  return normalizedPath.startsWith("rust/")
-    ? normalizedPath.slice("rust/".length)
+  // The Rust sensor resolves report sources against the crate root
+  // (rust/crates/torrus/), matching its src/... component paths.
+  const crateRoot = "rust/crates/torrus/";
+  return normalizedPath.startsWith(crateRoot)
+    ? normalizedPath.slice(crateRoot.length)
     : normalizedPath;
 };
 
