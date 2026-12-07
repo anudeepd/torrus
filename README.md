@@ -71,6 +71,21 @@ Run it:
 ./rust/target/release/torrus serve
 ```
 
+On Windows, use the native commands instead of `make`:
+
+```powershell
+cd frontend
+npm ci
+npm run build
+cd ..
+cargo build --release --features ldap -p torrus --manifest-path rust/Cargo.toml
+.\rust\target\release\torrus.exe serve --no-browser
+```
+
+Windows uses Pageant for SSH-agent authentication and falls back to identity
+files or a password. Linux, macOS, and Windows are all first-class release
+targets.
+
 This opens the terminal in your browser. Useful flags:
 
 ```bash
@@ -141,7 +156,8 @@ torrus serve
 
 The wheel is platform-specific, because it contains the compiled binary. Build
 it on each target platform, or use the release artifacts for Linux, macOS, and
-Windows. `make
+Windows. Every release publishes both the standalone binary and the wheel for
+each target. `make
 install-smoke` installs a built wheel into a throwaway venv and checks the CLI,
 `/healthz`, and the embedded frontend.
 
