@@ -80,14 +80,14 @@ jobs:
           args: --release --manifest-path rust/crates/torrus/Cargo.toml --out dist
       - name: Smoke-test the wheel without LDAP
         working-directory: .
-        run: node scripts/smoke-wheel.mjs rust/dist
+        run: node scripts/smoke-wheel.mjs dist
       - name: Smoke-test the wheel with LDAP configured
         working-directory: .
-        run: node scripts/smoke-wheel.mjs rust/dist --ldap
+        run: node scripts/smoke-wheel.mjs dist --ldap
       - uses: actions/upload-artifact@v4
         with:
           name: torrus-wheel-windows
-          path: rust/dist/*.whl
+          path: dist/*.whl
 
   frontend:
     name: Frontend
