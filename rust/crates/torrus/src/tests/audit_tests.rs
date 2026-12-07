@@ -238,6 +238,8 @@ fn output_prompts_cover_keywords_and_tail_trimming() {
     audit.observe_input(meta("alice", "session", "other"), b"value\r", false);
     audit.observe_output("session", "question", b"password?");
     audit.observe_input(meta("alice", "session", "question"), b"value\r", false);
+    audit.observe_output("session", "neither", b"password reset");
+    audit.observe_input(meta("alice", "session", "neither"), b"value\r", false);
     let long = format!("{}\npassword:", "x".repeat(PROMPT_TAIL_CHARS + 10));
     audit.observe_output("session", "long", long.as_bytes());
     audit.observe_input(meta("alice", "session", "long"), b"value\r", false);

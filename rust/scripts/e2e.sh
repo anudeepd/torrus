@@ -363,6 +363,18 @@ start_mock_env "$SSH_PORT_A" "$ROOT" TORRUS_MOCK_FAIL_CHANNEL_OPEN_AFTER=2
 node "$RUST_DIR/scripts/fault-smoke.mjs" "http://127.0.0.1:$WEB_PORT" "$SSH_PORT_A" sftp-channel-open
 stop_mock "$SSH_PORT_A"
 
+start_mock_env "$SSH_PORT_A" "$ROOT" TORRUS_MOCK_FAIL_CHANNEL_OPEN_AFTER=3
+node "$RUST_DIR/scripts/fault-smoke.mjs" "http://127.0.0.1:$WEB_PORT" "$SSH_PORT_A" upload-channel-open
+stop_mock "$SSH_PORT_A"
+
+start_mock_env "$SSH_PORT_A" "$ROOT" TORRUS_MOCK_FAIL_SFTP_SUBSYSTEM_AFTER=1
+node "$RUST_DIR/scripts/fault-smoke.mjs" "http://127.0.0.1:$WEB_PORT" "$SSH_PORT_A" upload-sftp-subsystem
+stop_mock "$SSH_PORT_A"
+
+start_mock_env "$SSH_PORT_A" "$ROOT" TORRUS_MOCK_CLOSE_SFTP_AFTER=1
+node "$RUST_DIR/scripts/fault-smoke.mjs" "http://127.0.0.1:$WEB_PORT" "$SSH_PORT_A" upload-sftp-handshake
+stop_mock "$SSH_PORT_A"
+
 start_mock_env "$SSH_PORT_A" "$ROOT" TORRUS_MOCK_FAIL_STAT=1
 node "$RUST_DIR/scripts/fault-smoke.mjs" "http://127.0.0.1:$WEB_PORT" "$SSH_PORT_A" sftp-stat
 stop_mock "$SSH_PORT_A"

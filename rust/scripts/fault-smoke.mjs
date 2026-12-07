@@ -141,6 +141,28 @@ const main = async () => {
     }
     disconnect()
     console.log('fault sftp-realpath ok')
+  } else if (
+    mode === 'upload-channel-open' ||
+    mode === 'upload-sftp-subsystem' ||
+    mode === 'upload-sftp-handshake'
+  ) {
+    const result = await connect()
+    if (!result.ok) throw new Error(`connect failed: ${JSON.stringify(result)}`)
+    const open = await openSftp()
+    if (open.ok !== true) throw new Error('sftp open should succeed')
+    const init = await request(
+      `/_upload/init?session_id=${session_id}&tab_id=${tab_id}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ filename: 'fault-upload.bin', size: 4, dir: '.' }),
+      },
+    )
+    if (init.response.ok) {
+      throw new Error(`expected ${mode} upload failure, got success`)
+    }
+    disconnect()
+    console.log(`fault ${mode} ok`)
   } else if (mode === 'sftp-channel-open') {
     const result = await connect()
     if (!result.ok) throw new Error(`connect failed: ${JSON.stringify(result)}`)

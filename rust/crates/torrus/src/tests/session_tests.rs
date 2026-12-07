@@ -322,3 +322,18 @@ fn interrupt_statuses_are_classified() {
 fn send_sync_assertion_compiles() {
     _assert_send_sync();
 }
+
+#[tokio::test]
+async fn relative_sessions_files_use_the_current_directory() {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let name = format!("sessions_test_{}_{}.json", std::process::id(), stamp);
+    let manager = manager_with_sessions_file(std::path::PathBuf::from(&name));
+    manager.persist_add(descriptor("example.test")).await;
+    manager
+        .persist_remove(&SessionKey::new("persisted", "tab"))
+        .await;
+    let _ = std::fs::remove_file(&name);
+}

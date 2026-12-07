@@ -155,6 +155,33 @@ const main = async () => {
     throw new Error(`anonymous admin subscribe was accepted: ${JSON.stringify(rejected)}`)
   }
   anonymous.disconnect()
+
+  const nonAdmin = io(url, {
+    transports: ['websocket'],
+    reconnection: false,
+    timeout: 8000,
+    extraHeaders: { 'X-Forwarded-User': 'bob' },
+  })
+  await new Promise((resolve, reject) => {
+    nonAdmin.once('connect', resolve)
+    nonAdmin.once('connect_error', reject)
+  })
+  const nonAdminRejected = await new Promise((resolve, reject) => {
+    const timer = setTimeout(
+      () => reject(new Error('non-admin admin:subscribe ack timed out')),
+      8000,
+    )
+    nonAdmin.emit('admin:subscribe', ack => {
+      clearTimeout(timer)
+      resolve(ack)
+    })
+  })
+  if (nonAdminRejected?.ok !== false) {
+    throw new Error(
+      `non-admin admin subscribe was accepted: ${JSON.stringify(nonAdminRejected)}`,
+    )
+  }
+  nonAdmin.disconnect()
   console.log('admin smoke ok')
 }
 

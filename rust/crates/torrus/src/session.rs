@@ -114,7 +114,7 @@ pub struct Session {
     control_tx: mpsc::Sender<ControlRequest>,
     attached: RwLock<HashMap<String, SocketRef>>,
     #[cfg(feature = "ldap")]
-    audit: Option<Arc<crate::audit::AuditStore>>,
+    audit: Arc<crate::audit::AuditStore>,
     reader_abort: std::sync::OnceLock<AbortHandle>,
     writer_abort: std::sync::OnceLock<AbortHandle>,
     closed_tx: tokio::sync::watch::Sender<()>,
@@ -233,9 +233,8 @@ impl Session {
     async fn publish(&self, data: Bytes) {
         self.touch();
         #[cfg(feature = "ldap")]
-        if let Some(audit) = &self.audit {
-            audit.observe_output(&self.key.session_id, &self.key.tab_id, &data);
-        }
+        self.audit
+            .observe_output(&self.key.session_id, &self.key.tab_id, &data);
         if let Some(capture) = &self.capture {
             capture.lock().process(&data);
         }
@@ -616,9 +615,10 @@ impl SessionManager {
 
     #[cfg(feature = "ldap")]
     fn forget_audit(&self, session: &Session) {
-        if let Some(audit) = self.audit.get() {
-            audit.forget(&session.key.session_id, &session.key.tab_id);
-        }
+        self.audit
+            .get()
+            .expect("audit store configured before sessions")
+            .forget(&session.key.session_id, &session.key.tab_id);
     }
 
     pub fn active_count(&self) -> usize {
@@ -1059,7 +1059,11 @@ impl SessionManager {
             control_tx,
             attached: RwLock::new(HashMap::new()),
             #[cfg(feature = "ldap")]
-            audit: self.audit.get().cloned(),
+            audit: self
+                .audit
+                .get()
+                .expect("audit store configured before sessions")
+                .clone(),
             reader_abort: std::sync::OnceLock::new(),
             writer_abort: std::sync::OnceLock::new(),
             closed_tx,

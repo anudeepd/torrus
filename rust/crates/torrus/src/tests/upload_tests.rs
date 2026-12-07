@@ -242,3 +242,16 @@ async fn audit_info_reads_live_upload_metadata() {
     );
     assert_eq!(uploads.audit_info("missing"), None);
 }
+
+#[test]
+fn new_ranges_insert_between_existing_spans() {
+    let mut ranges = RangeTracker::default();
+    ranges.add(0, 10);
+    ranges.add(20, 30);
+    ranges.add(40, 50);
+    ranges.add(12, 18);
+    assert_eq!(
+        ranges.to_json(),
+        vec![(0, 10), (12, 18), (20, 30), (40, 50)]
+    );
+}

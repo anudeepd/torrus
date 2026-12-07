@@ -967,16 +967,26 @@ async fn upload_complete(
     Path(id): Path<String>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
+    #[cfg(feature = "ldap")]
+    let audit = state.uploads.audit_info(&id);
     let download = state
         .uploads
         .complete(Path(id.clone()), Query(params.clone()))
         .await;
     #[cfg(feature = "ldap")]
     if download.status() == StatusCode::OK
-        && let Some((tab_id, destination, size)) = state.uploads.audit_info(&id)
+        && let Some((tab_id, destination, size)) = audit
         && let Some(tab) = state.sftp.get(&tab_id)
     {
-        audit_sftp(&state, &tab, "upload", &destination, size, "");
+        audit_sftp(
+            &state,
+            &tab.session_id,
+            &tab.source_tab_id,
+            "upload",
+            &destination,
+            size,
+            "",
+        );
     }
     download
 }
@@ -992,7 +1002,8 @@ async fn upload_cancel(
 #[cfg(feature = "ldap")]
 fn audit_sftp(
     state: &AppState,
-    tab: &SftpTab,
+    session_id: &str,
+    source_tab_id: &str,
     operation: &str,
     path: &str,
     size: u64,
@@ -1001,15 +1012,15 @@ fn audit_sftp(
     let Some(audit) = &state.audit else {
         return;
     };
-    let key = SessionKey::new(&tab.session_id, &tab.source_tab_id);
+    let key = SessionKey::new(session_id, source_tab_id);
     let Some(session) = state.sessions.get(&key) else {
         return;
     };
     audit.record_sftp(
         crate::audit::TerminalMeta {
             owner: &session.owner,
-            session_id: &tab.session_id,
-            tab_id: &tab.source_tab_id,
+            session_id,
+            tab_id: source_tab_id,
             host: &session.host,
             port: session.port,
             username: &session.username,
@@ -1048,7 +1059,15 @@ async fn sftp_download(
         Err(err) => return sftp_http_error(err),
     };
     #[cfg(feature = "ldap")]
-    audit_sftp(&state, &tab, "download", &path, size, "");
+    audit_sftp(
+        &state,
+        &tab.session_id,
+        &tab.source_tab_id,
+        "download",
+        &path,
+        size,
+        "",
+    );
     let disposition = attachment_disposition(&name);
     let mut response = Response::builder()
         .status(StatusCode::OK)
@@ -1101,7 +1120,15 @@ async fn sftp_bulk_download(
     };
     #[cfg(feature = "ldap")]
     for item in &items {
-        audit_sftp(&state, &tab, "bulk_download", &item.path, item.size, "");
+        audit_sftp(
+            &state,
+            &tab.session_id,
+            &tab.source_tab_id,
+            "bulk_download",
+            &item.path,
+            item.size,
+            "",
+        );
     }
     let zip = state.sftp.stream_zip(&tab, items);
     let name = format!("torrus-bulk-{}.zip", unix_now());
@@ -1240,7 +1267,6 @@ async fn api_create_session(
         .into_response(),
         Err(err) => {
             let status = match err.code {
-                "invalid_request" => StatusCode::BAD_REQUEST,
                 "private_host_blocked" | "auth_failed" => StatusCode::FORBIDDEN,
                 "capacity_reached" | "rate_limited" => StatusCode::TOO_MANY_REQUESTS,
                 _ => StatusCode::BAD_GATEWAY,
@@ -1556,6 +1582,40 @@ fn sftp_http_error(err: SftpError) -> Response {
 
 /// Register every event handler for a freshly connected Socket.IO socket.
 #[allow(unused_variables)]
+#[cfg(feature = "ldap")]
+fn audit_input(state: &AppState, key: &SessionKey, bytes: &[u8], sensitive: bool) {
+    let Some(audit) = &state.audit else {
+        return;
+    };
+    let Some(session) = state.sessions.get(key) else {
+        return;
+    };
+    audit.observe_input(
+        crate::audit::TerminalMeta {
+            owner: &session.owner,
+            session_id: &key.session_id,
+            tab_id: &key.tab_id,
+            host: &session.host,
+            port: session.port,
+            username: &session.username,
+        },
+        bytes,
+        sensitive,
+    );
+}
+
+#[cfg(feature = "ldap")]
+async fn forward_admin_events(
+    mut events: tokio::sync::broadcast::Receiver<Value>,
+    mut emit: impl FnMut(&Value) -> bool,
+) {
+    while let Ok(event) = events.recv().await {
+        if !emit(&event) {
+            break;
+        }
+    }
+}
+
 pub fn on_connect(socket: SocketRef, state: AppState) {
     let sid = socket.id.to_string();
     tracing::info!(sid, "client connected");
@@ -1692,27 +1752,12 @@ pub fn on_connect(socket: SocketRef, state: AppState) {
                 }
                 _ => return,
             };
-            let sensitive = data
+            let _sensitive = data
                 .get("sensitive")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             #[cfg(feature = "ldap")]
-            if let Some(audit) = &state.audit
-                && let Some(session) = state.sessions.get(&key)
-            {
-                audit.observe_input(
-                    crate::audit::TerminalMeta {
-                        owner: &session.owner,
-                        session_id: &key.session_id,
-                        tab_id: &key.tab_id,
-                        host: &session.host,
-                        port: session.port,
-                        username: &session.username,
-                    },
-                    &bytes,
-                    sensitive,
-                );
-            }
+            audit_input(&state, &key, &bytes, _sensitive);
             state.sessions.input(&key, bytes).await;
         }
     });
@@ -1893,7 +1938,7 @@ pub fn on_connect(socket: SocketRef, state: AppState) {
     socket.on("sftp:download", {
         let state = state.clone();
         async move |socket: SocketRef, Data::<Value>(data)| {
-            let Some((_session_id, tab_id, tab)) =
+            let Some((_session_id, tab_id, _tab)) =
                 require_tab(&state, &socket, &data, Some("download"))
             else {
                 return;
@@ -1911,7 +1956,15 @@ pub fn on_connect(socket: SocketRef, state: AppState) {
             match state.sftp.inline_download(&tab_id, path).await {
                 Ok(download) => {
                     #[cfg(feature = "ldap")]
-                    audit_sftp(&state, &tab, "download", &download.path, download.size, "");
+                    audit_sftp(
+                        &state,
+                        &_tab.session_id,
+                        &_tab.source_tab_id,
+                        "download",
+                        &download.path,
+                        download.size,
+                        "",
+                    );
                     let _ = socket.emit(
                         "sftp:download:result",
                         &json!({
@@ -1932,7 +1985,8 @@ pub fn on_connect(socket: SocketRef, state: AppState) {
     socket.on("sftp:delete", {
         let state = state.clone();
         async move |socket: SocketRef, Data::<Value>(data)| {
-            let Some((_session_id, tab_id, tab)) = require_tab(&state, &socket, &data, None) else {
+            let Some((_session_id, tab_id, _tab)) = require_tab(&state, &socket, &data, None)
+            else {
                 return;
             };
             let paths: Vec<String> = match data.get("paths") {
@@ -1962,7 +2016,15 @@ pub fn on_connect(socket: SocketRef, state: AppState) {
                 match state.sftp.delete(&tab_id, &path).await {
                     Ok(resolved) => {
                         #[cfg(feature = "ldap")]
-                        audit_sftp(&state, &tab, "delete", &resolved, 0, "");
+                        audit_sftp(
+                            &state,
+                            &_tab.session_id,
+                            &_tab.source_tab_id,
+                            "delete",
+                            &resolved,
+                            0,
+                            "",
+                        );
                         results.push(json!({"ok": true, "path": resolved}));
                     }
                     Err(err) => results.push(json!({
@@ -1986,7 +2048,7 @@ pub fn on_connect(socket: SocketRef, state: AppState) {
     socket.on("sftp:rename", {
         let state = state.clone();
         async move |socket: SocketRef, Data::<Value>(data)| {
-            let Some((_session_id, tab_id, tab)) = require_tab(&state, &socket, &data, Some("rename")) else {
+            let Some((_session_id, tab_id, _tab)) = require_tab(&state, &socket, &data, Some("rename")) else {
                 return;
             };
             let old_path = as_str(data.get("old_path"), "");
@@ -1994,7 +2056,7 @@ pub fn on_connect(socket: SocketRef, state: AppState) {
             match state.sftp.rename(&tab_id, old_path, new_path).await {
                 Ok((old_path, new_path)) => {
                     #[cfg(feature = "ldap")]
-                    audit_sftp(&state, &tab, "rename", &old_path, 0, &new_path);
+                    audit_sftp(&state, &_tab.session_id, &_tab.source_tab_id, "rename", &old_path, 0, &new_path);
                     let _ = socket.emit(
                         "sftp:rename:result",
                         &json!({"tab_id": tab_id, "ok": true, "old_path": old_path, "new_path": new_path}),
@@ -2008,7 +2070,7 @@ pub fn on_connect(socket: SocketRef, state: AppState) {
     socket.on("sftp:mkdir", {
         let state = state.clone();
         async move |socket: SocketRef, Data::<Value>(data)| {
-            let Some((_session_id, tab_id, tab)) =
+            let Some((_session_id, tab_id, _tab)) =
                 require_tab(&state, &socket, &data, Some("mkdir"))
             else {
                 return;
@@ -2017,7 +2079,15 @@ pub fn on_connect(socket: SocketRef, state: AppState) {
             match state.sftp.mkdir(&tab_id, path).await {
                 Ok(path) => {
                     #[cfg(feature = "ldap")]
-                    audit_sftp(&state, &tab, "mkdir", &path, 0, "");
+                    audit_sftp(
+                        &state,
+                        &_tab.session_id,
+                        &_tab.source_tab_id,
+                        "mkdir",
+                        &path,
+                        0,
+                        "",
+                    );
                     let _ = socket.emit(
                         "sftp:mkdir:result",
                         &json!({"tab_id": tab_id, "ok": true, "path": path}),
@@ -2037,7 +2107,7 @@ pub fn on_connect(socket: SocketRef, state: AppState) {
             if !valid_id(session_id) || !valid_id(tab_id) || !valid_id(request_id) {
                 return;
             }
-            let Some(tab) = state.sftp.get_checked(tab_id, session_id) else {
+            let Some(_tab) = state.sftp.get_checked(tab_id, session_id) else {
                 emit_sftp_error(&socket, tab_id, &SftpError::connection_closed(), Some("mkdir"));
                 return;
             };
@@ -2067,7 +2137,7 @@ pub fn on_connect(socket: SocketRef, state: AppState) {
                 Ok(created) => {
                     #[cfg(feature = "ldap")]
                     for path in &created {
-                        audit_sftp(&state, &tab, "mkdir", path, 0, "");
+                        audit_sftp(&state, &_tab.session_id, &_tab.source_tab_id, "mkdir", path, 0, "");
                     }
                     let _ = socket.emit(
                         "sftp:mkdirs:result",
@@ -2093,7 +2163,7 @@ pub fn on_connect(socket: SocketRef, state: AppState) {
     socket.on("sftp:chmod", {
         let state = state.clone();
         async move |socket: SocketRef, Data::<Value>(data)| {
-            let Some((_session_id, tab_id, tab)) = require_tab(&state, &socket, &data, Some("chmod")) else {
+            let Some((_session_id, tab_id, _tab)) = require_tab(&state, &socket, &data, Some("chmod")) else {
                 return;
             };
             let mode = match data.get("mode") {
@@ -2115,7 +2185,7 @@ pub fn on_connect(socket: SocketRef, state: AppState) {
             match state.sftp.chmod(&tab_id, as_str(data.get("path"), ""), mode as u32).await {
                 Ok(path) => {
                     #[cfg(feature = "ldap")]
-                    audit_sftp(&state, &tab, "chmod", &path, 0, &format!("mode={mode:o}"));
+                    audit_sftp(&state, &_tab.session_id, &_tab.source_tab_id, "chmod", &path, 0, &format!("mode={mode:o}"));
                     let _ = socket.emit(
                         "sftp:chmod:result",
                         &json!({"tab_id": tab_id, "ok": true, "path": path, "mode": mode}),
@@ -2134,7 +2204,7 @@ pub fn on_connect(socket: SocketRef, state: AppState) {
     socket.on("sftp:chown", {
         let state = state.clone();
         async move |socket: SocketRef, Data::<Value>(data)| {
-            let Some((_session_id, tab_id, tab)) = require_tab(&state, &socket, &data, Some("chown")) else {
+            let Some((_session_id, tab_id, _tab)) = require_tab(&state, &socket, &data, Some("chown")) else {
                 return;
             };
             let (uid, gid) = match (data.get("uid"), data.get("gid")) {
@@ -2160,7 +2230,7 @@ pub fn on_connect(socket: SocketRef, state: AppState) {
             {
                 Ok(path) => {
                     #[cfg(feature = "ldap")]
-                    audit_sftp(&state, &tab, "chown", &path, 0, &format!("uid={uid} gid={gid}"));
+                    audit_sftp(&state, &_tab.session_id, &_tab.source_tab_id, "chown", &path, 0, &format!("uid={uid} gid={gid}"));
                     let _ = socket.emit(
                         "sftp:chown:result",
                         &json!({"tab_id": tab_id, "ok": true, "path": path, "uid": uid, "gid": gid}),
@@ -2207,22 +2277,21 @@ pub fn on_connect(socket: SocketRef, state: AppState) {
 
     socket.on(
         "admin:subscribe",
-        async move |socket: SocketRef, ack: AckSender| {
+        async move |_socket: SocketRef, ack: AckSender| {
             #[cfg(feature = "ldap")]
             {
-                let admin = socket.req_parts().extensions.get::<AdminState>().cloned();
-                let user = socket.req_parts().extensions.get::<AuthUser>().cloned();
+                let admin = _socket.req_parts().extensions.get::<AdminState>().cloned();
+                let user = _socket.req_parts().extensions.get::<AuthUser>().cloned();
                 if let (Some(admin), Some(user)) = (admin, user)
                     && admin.is_admin(&user.username)
                 {
-                    let mut events = admin.subscribe();
+                    let events = admin.subscribe();
                     let _ = ack.send(&json!({"ok": true}));
                     tokio::spawn(async move {
-                        while let Ok(event) = events.recv().await {
-                            if socket.emit("admin:event", &event).is_err() {
-                                break;
-                            }
-                        }
+                        forward_admin_events(events, |event| {
+                            _socket.emit("admin:event", event).is_ok()
+                        })
+                        .await;
                     });
                     return;
                 }

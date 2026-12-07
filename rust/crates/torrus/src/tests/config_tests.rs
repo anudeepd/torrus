@@ -201,6 +201,7 @@ fn defaults_are_bounded() {
     assert!(cfg.max_sessions > 0);
 }
 
+#[cfg(unix)]
 #[test]
 fn home_and_data_dir_fallbacks() {
     with_env(

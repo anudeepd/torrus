@@ -45,6 +45,7 @@ impl russh::server::Server for Server {
             stream_file: self.stream_file.clone(),
             channels: self.channels.clone(),
             channels_opened: 0,
+            sftp_subsystems: 0,
         }
     }
 }
@@ -56,6 +57,7 @@ struct Conn {
     stream_file: Option<PathBuf>,
     channels: Arc<tokio::sync::Mutex<HashMap<ChannelId, Channel<Msg>>>>,
     channels_opened: usize,
+    sftp_subsystems: usize,
 }
 
 impl russh::server::Handler for Conn {
@@ -282,8 +284,26 @@ impl russh::server::Handler for Conn {
         name: &str,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        if name != "sftp" || fail("TORRUS_MOCK_NO_SFTP") {
+        if name != "sftp" {
             session.channel_failure(channel_id)?;
+            return Ok(());
+        }
+        if fail("TORRUS_MOCK_NO_SFTP") {
+            return Err(russh::Error::Disconnect);
+        }
+        self.sftp_subsystems += 1;
+        if env_u64("TORRUS_MOCK_FAIL_SFTP_SUBSYSTEM_AFTER")
+            .is_some_and(|after| self.sftp_subsystems > after as usize)
+        {
+            return Err(russh::Error::Disconnect);
+        }
+        if env_u64("TORRUS_MOCK_CLOSE_SFTP_AFTER")
+            .is_some_and(|after| self.sftp_subsystems > after as usize)
+        {
+            let channel = self.channels.lock().await.remove(&channel_id);
+            if let Some(channel) = channel {
+                let _ = channel.close().await;
+            }
             return Ok(());
         }
         let root = match &self.root {

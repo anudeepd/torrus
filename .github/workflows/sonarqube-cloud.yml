@@ -48,7 +48,6 @@ jobs:
           export RUSTC_BOOTSTRAP=1
           export RUSTFLAGS="-Z coverage-options=branch"
           cargo +nightly test --lib --bins --tests
-          cargo +nightly build
           cargo +nightly build --features ldap
           cp target/debug/torrus target/debug/torrus-ldap
           cargo +nightly build

@@ -120,13 +120,6 @@ impl HostKeyStore {
         }
 
         self.record(host, port, &key_type, &blob).await?;
-        tracing::warn!(
-            host,
-            port,
-            key_type,
-            fingerprint,
-            "recording new SSH host key on first use"
-        );
         Ok(VerifyOutcome::Recorded { fingerprint })
     }
 

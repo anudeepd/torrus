@@ -1141,6 +1141,9 @@ proxy:
     #[tokio::test]
     async fn admin_users_marks_disabled_users() {
         let (_dir, admin, state) = fixture();
+        state
+            .sessions
+            .seed_info(session_info("stream-empty", "", 1, 5));
         let fingerprint = admin.policy_snapshot().unwrap().fingerprint;
         admin
             .policy_mutate("bob", false, Some(&fingerprint))
@@ -1984,4 +1987,30 @@ async fn upload_init_rejects_unreadable_and_invalid_bodies() {
     )
     .await;
     assert_eq!(too_large.status(), StatusCode::BAD_REQUEST);
+}
+
+#[cfg(feature = "ldap")]
+#[test]
+fn audit_helpers_ignore_missing_audit_and_sessions() {
+    let (state, dir) = test_state();
+    let key = SessionKey::new("s", "t");
+    super::audit_input(&state, &key, b"ls", false);
+    super::audit_sftp(&state, "s", "t", "download", "/x", 1, "");
+    let audit = crate::audit::AuditStore::open(Some(dir.path().join("audit.db"))).unwrap();
+    let state = state.with_audit(audit);
+    super::audit_input(&state, &key, b"ls", false);
+    super::audit_sftp(&state, "s", "t", "download", "/x", 1, "");
+}
+
+#[cfg(feature = "ldap")]
+#[tokio::test]
+async fn admin_event_forwarding_stops_on_drop_and_emit_failure() {
+    let (tx, rx) = tokio::sync::broadcast::channel(4);
+    tx.send(json!({"kind": "a"})).unwrap();
+    drop(tx);
+    super::forward_admin_events(rx, |_| true).await;
+
+    let (tx, rx) = tokio::sync::broadcast::channel(4);
+    tx.send(json!({"kind": "b"})).unwrap();
+    super::forward_admin_events(rx, |_| false).await;
 }
