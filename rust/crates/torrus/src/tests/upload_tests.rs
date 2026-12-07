@@ -142,13 +142,9 @@ async fn missing_uploads_return_not_found() {
             .status(),
         StatusCode::NOT_FOUND
     );
-    assert_eq!(
-        uploads
-            .complete(Path(id.clone()), query.clone())
-            .await
-            .status(),
-        StatusCode::NOT_FOUND
-    );
+    let (complete, audit) = uploads.complete(Path(id.clone()), query.clone()).await;
+    assert_eq!(complete.status(), StatusCode::NOT_FOUND);
+    assert!(audit.is_none());
     assert_eq!(
         uploads.cancel(Path(id), query).await.status(),
         StatusCode::NOT_FOUND
@@ -180,67 +176,6 @@ fn helper_errors_keep_stable_codes() {
         StatusCode::NOT_FOUND
     );
     assert!(unix_now() > 0);
-}
-
-#[cfg(feature = "ldap")]
-use std::collections::HashMap;
-
-#[cfg(feature = "ldap")]
-struct Mini;
-
-#[cfg(feature = "ldap")]
-impl russh_sftp::server::Handler for Mini {
-    type Error = russh_sftp::protocol::StatusCode;
-
-    fn unimplemented(&self) -> Self::Error {
-        russh_sftp::protocol::StatusCode::OpUnsupported
-    }
-
-    async fn init(
-        &mut self,
-        _version: u32,
-        _extensions: HashMap<String, String>,
-    ) -> Result<russh_sftp::protocol::Version, Self::Error> {
-        Ok(russh_sftp::protocol::Version::new())
-    }
-}
-
-#[cfg(feature = "ldap")]
-#[tokio::test]
-async fn audit_info_reads_live_upload_metadata() {
-    let (uploads, _config) = store(2);
-    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-    tokio::spawn(async move {
-        russh_sftp::server::run(server_io, Mini).await;
-    });
-    let client = russh_sftp::client::SftpSession::new(client_io)
-        .await
-        .unwrap();
-    let permit = uploads.permits.clone().try_acquire_owned().unwrap();
-    let session = Arc::new(UploadSession {
-        id: "upload".to_string(),
-        remote_session_id: "session".to_string(),
-        tab_id: "tab".to_string(),
-        resolved: "/dest.txt".to_string(),
-        size: 42,
-        directory: "/".to_string(),
-        filename: "dest.txt".to_string(),
-        staging: "/staging".to_string(),
-        destination: "/dest.txt".to_string(),
-        client: Arc::new(client),
-        file: Mutex::new(None),
-        ranges: Mutex::new(RangeTracker::default()),
-        _permit: permit,
-        closing: AtomicBool::new(false),
-        last_touch: AtomicU64::new(0),
-        expires_at: AtomicU64::new(0),
-    });
-    uploads.sessions.insert("upload".to_string(), session);
-    assert_eq!(
-        uploads.audit_info("upload"),
-        Some(("tab".to_string(), "/dest.txt".to_string(), 42))
-    );
-    assert_eq!(uploads.audit_info("missing"), None);
 }
 
 #[test]

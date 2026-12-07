@@ -957,16 +957,14 @@ async fn upload_complete(
     Path(id): Path<String>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    #[cfg(feature = "ldap")]
-    let audit = state.uploads.audit_info(&id);
-    let download = state
+    let (download, _audit) = state
         .uploads
         .complete(Path(id.clone()), Query(params.clone()))
         .await;
     #[cfg(feature = "ldap")]
     if download.status() == StatusCode::OK {
         let (tab_id, destination, size) =
-            audit.expect("completed upload existed before completion");
+            _audit.expect("successful completion returns audit metadata");
         if let Some(tab) = state.sftp.get(&tab_id) {
             audit_sftp(
                 &state,
