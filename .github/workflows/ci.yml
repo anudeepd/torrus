@@ -168,6 +168,9 @@ jobs:
       - name: Build test binaries
         run: |
           cargo build
+          cargo build --features ldap
+          cp target/debug/torrus target/debug/torrus-ldap
+          cargo build
           cargo build -p torrus --example mock_ssh
       - name: End-to-end
         run: timeout 900 bash scripts/e2e.sh
