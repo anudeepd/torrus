@@ -92,6 +92,33 @@ pub struct AuditFilter {
     pub limit: usize,
 }
 
+fn common_filters(clauses: &mut Vec<String>, values: &mut Vec<SqlValue>, filter: &AuditFilter) {
+    if let Some(username) = &filter.username {
+        clauses.push("ldap_username LIKE ? COLLATE NOCASE ESCAPE '\\'".to_string());
+        values.push(SqlValue::Text(like(username)));
+    }
+    if let Some(since) = &filter.since {
+        clauses.push("occurred_at >= ?".to_string());
+        values.push(SqlValue::Text(since.clone()));
+    }
+    if let Some(until) = &filter.until {
+        clauses.push("occurred_at <= ?".to_string());
+        values.push(SqlValue::Text(until.clone()));
+    }
+    if let Some(host) = &filter.host {
+        clauses.push("ssh_host LIKE ? COLLATE NOCASE ESCAPE '\\'".to_string());
+        values.push(SqlValue::Text(like(host)));
+    }
+}
+
+fn sql_where_clause(clauses: &[String]) -> String {
+    if clauses.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", clauses.join(" AND "))
+    }
+}
+
 impl AuditStore {
     pub fn open(path: Option<PathBuf>) -> anyhow::Result<Arc<Self>> {
         let path = path.unwrap_or_else(default_path);
@@ -341,10 +368,7 @@ impl AuditStore {
     fn terminal_events(&self, filter: &AuditFilter, limit: usize) -> anyhow::Result<Vec<Value>> {
         let mut clauses = Vec::new();
         let mut values = Vec::<SqlValue>::new();
-        if let Some(username) = &filter.username {
-            clauses.push("ldap_username LIKE ? COLLATE NOCASE ESCAPE '\\'".to_string());
-            values.push(SqlValue::Text(like(username)));
-        }
+        common_filters(&mut clauses, &mut values, filter);
         if let Some(query) = &filter.input {
             clauses.push(
                 "(CAST(input_data AS TEXT) LIKE ? COLLATE NOCASE ESCAPE '\\' \
@@ -359,29 +383,13 @@ impl AuditStore {
                 values.push(SqlValue::Text(like(query)));
             }
         }
-        if let Some(since) = &filter.since {
-            clauses.push("occurred_at >= ?".to_string());
-            values.push(SqlValue::Text(since.clone()));
-        }
-        if let Some(until) = &filter.until {
-            clauses.push("occurred_at <= ?".to_string());
-            values.push(SqlValue::Text(until.clone()));
-        }
-        if let Some(host) = &filter.host {
-            clauses.push("ssh_host LIKE ? COLLATE NOCASE ESCAPE '\\'".to_string());
-            values.push(SqlValue::Text(like(host)));
-        }
         if let Some(kind) = &filter.kind
             && matches!(kind.as_str(), "command" | "sensitive" | "terminal_input")
         {
             clauses.push("event_kind = ?".to_string());
             values.push(SqlValue::Text(kind.clone()));
         }
-        let where_clause = if clauses.is_empty() {
-            String::new()
-        } else {
-            format!(" WHERE {}", clauses.join(" AND "))
-        };
+        let where_clause = sql_where_clause(&clauses);
         values.push(SqlValue::Integer(limit as i64));
         let db = self
             .inner
@@ -423,10 +431,7 @@ impl AuditStore {
     ) -> anyhow::Result<Vec<Value>> {
         let mut clauses = Vec::new();
         let mut values = Vec::<SqlValue>::new();
-        if let Some(username) = &filter.username {
-            clauses.push("ldap_username LIKE ? COLLATE NOCASE ESCAPE '\\'".to_string());
-            values.push(SqlValue::Text(like(username)));
-        }
+        common_filters(&mut clauses, &mut values, filter);
         if let Some(query) = &filter.input {
             clauses.push(
                 "(path LIKE ? COLLATE NOCASE ESCAPE '\\' \
@@ -443,27 +448,11 @@ impl AuditStore {
                 values.push(SqlValue::Text(like(query)));
             }
         }
-        if let Some(since) = &filter.since {
-            clauses.push("occurred_at >= ?".to_string());
-            values.push(SqlValue::Text(since.clone()));
-        }
-        if let Some(until) = &filter.until {
-            clauses.push("occurred_at <= ?".to_string());
-            values.push(SqlValue::Text(until.clone()));
-        }
-        if let Some(host) = &filter.host {
-            clauses.push("ssh_host LIKE ? COLLATE NOCASE ESCAPE '\\'".to_string());
-            values.push(SqlValue::Text(like(host)));
-        }
         if let Some(operation) = operation {
             clauses.push("operation = ?".to_string());
             values.push(SqlValue::Text(operation.to_string()));
         }
-        let where_clause = if clauses.is_empty() {
-            String::new()
-        } else {
-            format!(" WHERE {}", clauses.join(" AND "))
-        };
+        let where_clause = sql_where_clause(&clauses);
         values.push(SqlValue::Integer(limit as i64));
         let db = self
             .inner
