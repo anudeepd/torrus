@@ -1,6 +1,6 @@
 WHEEL_VENV ?= .venv-wheel
 
-.PHONY: build frontend dev frontend-dev test lint check verify-assets wheel wheel-ldap install-smoke install-smoke-ldap clean
+.PHONY: build frontend dev frontend-dev test lint check verify-assets wheel install-smoke clean
 
 # Build the frontend bundle.
 frontend:
@@ -39,7 +39,8 @@ verify-assets:
 
 check: lint test verify-assets
 
-# Build a pip wheel that carries the native binary.
+# Build the deployable pip wheel. LDAP is compiled in; the YAML config still
+# activates authentication at runtime.
 wheel: frontend $(WHEEL_VENV)/bin/maturin
 	$(WHEEL_VENV)/bin/maturin build --release --manifest-path rust/crates/torrus/Cargo.toml -o dist
 
@@ -47,16 +48,10 @@ $(WHEEL_VENV)/bin/maturin:
 	python3 -m venv $(WHEEL_VENV)
 	$(WHEEL_VENV)/bin/pip install --disable-pip-version-check "maturin>=1.14,<2"
 
-# Build the LDAP-enabled wheel variant. ldapgate is linked into the binary.
-wheel-ldap: frontend $(WHEEL_VENV)/bin/maturin
-	$(WHEEL_VENV)/bin/maturin build --release --features ldap --manifest-path rust/crates/torrus/Cargo.toml -o dist-ldap
-
-# Install the wheel in a throwaway venv and exercise the real binary.
+# Install the wheel in a throwaway venv and exercise the real binary, including
+# the LDAP login path.
 install-smoke: wheel
-	python3 scripts/smoke_wheel.py dist
-
-install-smoke-ldap: wheel-ldap
-	python3 scripts/smoke_wheel.py dist-ldap --ldap
+	python3 scripts/smoke_wheel.py dist --ldap
 
 clean:
 	cd rust && cargo clean

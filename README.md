@@ -144,15 +144,10 @@ it on each target platform, or let CI produce the manylinux wheel. `make
 install-smoke` installs a built wheel into a throwaway venv and checks the CLI,
 `/healthz`, and the embedded frontend.
 
-LDAP stays a compile-time feature, not a separate wheel. Build the LDAP-enabled
-wheel with:
-
-```bash
-make wheel-ldap
-```
-
-The resulting wheel still installs as `torrus` and carries one binary with
-ldapgate linked in. There is no `ldapgate` wheel to install alongside it.
+LDAP is compiled into the wheel. `make wheel` builds with `--features ldap`
+(set in `[tool.maturin]`), and the YAML config activates authentication at
+runtime. There is no plain wheel target and no `ldapgate` wheel to install
+alongside it.
 
 ## Connecting to private hosts
 

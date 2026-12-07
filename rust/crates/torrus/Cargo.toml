@@ -38,7 +38,7 @@ hmac = "0.12"
 http-body-util = "0.1"
 include_dir = "0.7"
 ipnet = "2"
-ldapgate = { git = "https://github.com/anudeepd/ldapgate", branch = "rust", optional = true }
+ldapgate = { git = "https://github.com/anudeepd/ldapgate", tag = "rust-v0.1.0", optional = true }
 mime_guess = "2"
 parking_lot = "0.12"
 percent-encoding = "2"
