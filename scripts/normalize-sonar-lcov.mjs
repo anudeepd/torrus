@@ -27,7 +27,12 @@ const normalizeSourcePath = (sourcePath) => {
     throw new Error(`LCOV source is outside the repository: ${sourcePath}`);
   }
 
-  return relativePath.split(path.sep).join("/");
+  const normalizedPath = relativePath.split(path.sep).join("/");
+  // Sonar's Rust module is rooted at the Cargo workspace, so Rust report paths
+  // must be relative to rust/ rather than the repository root.
+  return normalizedPath.startsWith("rust/")
+    ? normalizedPath.slice("rust/".length)
+    : normalizedPath;
 };
 
 for (const reportPath of reportPaths) {
