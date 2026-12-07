@@ -514,6 +514,8 @@ impl russh_sftp::server::Handler for SftpSession {
                 let _ =
                     tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).await;
             }
+            #[cfg(not(unix))]
+            let _ = mode;
         }
         let handle = self.next_handle();
         self.handles
@@ -763,9 +765,11 @@ impl russh_sftp::server::Handler for SftpSession {
     ) -> Result<Status, Self::Error> {
         let link = self.resolve(&linkpath)?;
         #[cfg(unix)]
-        tokio::fs::symlink(targetpath, &link)
+        tokio::fs::symlink(&targetpath, &link)
             .await
             .map_err(|_| StatusCode::Failure)?;
+        #[cfg(not(unix))]
+        let _ = (&targetpath, &link);
         Ok(ok_status(id))
     }
 }
@@ -779,6 +783,8 @@ async fn apply_attrs(path: &Path, attrs: &FileAttributes) -> Result<(), StatusCo
                 .await
                 .map_err(|_| StatusCode::Failure)?;
         }
+        #[cfg(not(unix))]
+        let _ = (path, mode);
     }
     Ok(())
 }
