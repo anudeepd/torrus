@@ -73,6 +73,28 @@ jobs:
             exit 1
           fi
 
+  wheel:
+    name: Wheel
+    runs-on: ubuntu-24.04
+    needs: [rust, frontend]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: build
+          args: --release --manifest-path rust/crates/torrus/Cargo.toml --out dist
+          manylinux: auto
+      - name: Smoke-test wheel
+        run: python3 scripts/smoke_wheel.py dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: torrus-wheel
+          path: dist/*.whl
+
   e2e:
     name: End-to-end
     runs-on: ubuntu-latest

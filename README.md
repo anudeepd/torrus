@@ -73,6 +73,32 @@ torrus serve --log-file /var/log/torrus.log
 Pass `--ssl-keyfile` and `--ssl-certfile` together to serve HTTPS directly.
 When TLS ends at a reverse proxy, run Torrus over its private HTTP hop.
 
+## Wheel packaging
+
+Torrus also builds as a pip wheel that carries the same native binary. The wheel
+has no Python runtime dependencies; `pip install` puts `torrus` on PATH.
+
+```bash
+make wheel
+pip install dist/torrus-*.whl
+torrus serve
+```
+
+The wheel is platform-specific, because it contains the compiled binary. Build
+it on each target platform, or let CI produce the manylinux wheel. `make
+install-smoke` installs a built wheel into a throwaway venv and checks the CLI,
+`/healthz`, and the embedded frontend.
+
+LDAP stays a compile-time feature, not a separate wheel. Once the ldapgate
+middleware is wired into Torrus, build the LDAP-enabled wheel with:
+
+```bash
+make wheel-ldap
+```
+
+The resulting wheel still installs as `torrus` and carries one binary with
+ldapgate linked in. There is no `ldapgate` wheel to install alongside it.
+
 ## Connecting to private hosts
 
 Torrus refuses targets that are not publicly routable by default. Set

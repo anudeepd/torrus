@@ -20,6 +20,11 @@ frontend/test-results/
 # Rust
 rust/target/
 
+# Wheel packaging
+.venv-wheel/
+dist/
+dist-ldap/
+
 # Test coverage reports
 coverage/
 *.profraw
