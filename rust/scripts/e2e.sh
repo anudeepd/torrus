@@ -18,10 +18,16 @@ Host mockalias
 EOF
 TORRUS_PID=""
 MOCK_PID=""
+ALT_PID=""
+TLS_PID=""
+BROWSER_PID=""
 
 cleanup() {
   [[ -n "$MOCK_PID" ]] && kill "$MOCK_PID" 2>/dev/null || true
   [[ -n "$TORRUS_PID" ]] && kill "$TORRUS_PID" 2>/dev/null || true
+  [[ -n "$ALT_PID" ]] && kill "$ALT_PID" 2>/dev/null || true
+  [[ -n "$TLS_PID" ]] && kill "$TLS_PID" 2>/dev/null || true
+  [[ -n "$BROWSER_PID" ]] && kill "$BROWSER_PID" 2>/dev/null || true
   wait 2>/dev/null || true
   if [[ "${E2E_KEEP_WORK:-}" == "1" ]]; then
     echo "e2e work dir kept: $WORK" >&2
@@ -690,6 +696,7 @@ stop_pid "$TLS_PID"
 mkdir -p "$WORK/bin"
 printf '#!/bin/sh\ntouch "%s/browser-opened"\n' "$WORK" >"$WORK/bin/open"
 chmod +x "$WORK/bin/open"
+ln -sf open "$WORK/bin/xdg-open"
 BROWSER_PORT=$((WEB_PORT + 51))
 PATH="$WORK/bin:$PATH" \
 TORRUS_SSH_KNOWN_HOSTS="$WORK/browser-known_hosts" \
