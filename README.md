@@ -140,7 +140,8 @@ torrus serve
 ```
 
 The wheel is platform-specific, because it contains the compiled binary. Build
-it on each target platform, or let CI produce the manylinux wheel. `make
+it on each target platform, or use the release artifacts for Linux, macOS, and
+Windows. `make
 install-smoke` installs a built wheel into a throwaway venv and checks the CLI,
 `/healthz`, and the embedded frontend.
 
