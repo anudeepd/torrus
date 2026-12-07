@@ -1400,6 +1400,7 @@ async fn authenticate_outbound(
 }
 
 async fn try_agent(handle: &mut Handle<ClientHandler>, username: &str) -> bool {
+    #[cfg(unix)]
     let mut agent = match AgentClient::connect_env().await {
         Ok(agent) => agent,
         Err(err) => {
@@ -1407,6 +1408,19 @@ async fn try_agent(handle: &mut Handle<ClientHandler>, username: &str) -> bool {
             return false;
         }
     };
+    #[cfg(windows)]
+    let mut agent = match AgentClient::connect_pageant().await {
+        Ok(agent) => agent,
+        Err(err) => {
+            tracing::debug!(%err, "SSH agent unavailable");
+            return false;
+        }
+    };
+    #[cfg(not(any(unix, windows)))]
+    {
+        tracing::debug!("SSH agent is not supported on this platform");
+        return false;
+    }
     let identities = match agent.request_identities().await {
         Ok(identities) => identities,
         Err(err) => {

@@ -208,6 +208,7 @@ fn certificate_public_keys_are_extracted() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn record_creates_nested_parent_directories() {
     use std::os::unix::fs::PermissionsExt as _;
