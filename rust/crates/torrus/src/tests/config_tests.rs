@@ -157,8 +157,8 @@ fn environment_overrides_are_parsed_and_invalid_values_are_ignored() {
             assert_eq!(
                 cfg.ssh_identity_files,
                 vec![
-                    PathBuf::from(std::env::var("HOME").unwrap()).join("a"),
-                    PathBuf::from(std::env::var("HOME").unwrap()).join("b"),
+                    crate::config::home_dir().join("a"),
+                    crate::config::home_dir().join("b")
                 ]
             );
             assert_eq!(cfg.bind_port, 8080);

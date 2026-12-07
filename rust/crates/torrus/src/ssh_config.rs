@@ -121,7 +121,7 @@ fn expand_path(value: &str, base: &Path) -> PathBuf {
     } else {
         PathBuf::from(value)
     };
-    if path.is_absolute() {
+    if path.is_absolute() || path.has_root() {
         path
     } else {
         base.join(path)
