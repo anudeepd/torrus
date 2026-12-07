@@ -48,6 +48,29 @@ const request = async (path, options = {}) => {
 }
 
 const main = async () => {
+  const mode = process.argv[4] ?? 'admin'
+  if (mode === 'remote-close') {
+    const socket = await connect()
+    const tabId = 'remote-close'
+    const connected = waitFor(socket, 'ssh:connected', p => p.tab_id === tabId)
+    const closed = waitFor(socket, 'ssh:closed', p => p.tab_id === tabId)
+    socket.emit('ssh:connect', {
+      session_id: 'remote-close',
+      tab_id: tabId,
+      host: '127.0.0.1',
+      port: sshPort,
+      username: 'tester',
+      password: 'secret',
+      cols: 80,
+      rows: 24,
+    })
+    await connected
+    await closed
+    socket.disconnect()
+    console.log('admin remote-close ok')
+    return
+  }
+
   const socket = await connect()
   const tabId = 'admin-smoke'
   const connected = waitFor(socket, 'ssh:connected', p => p.tab_id === tabId)
@@ -112,6 +135,20 @@ const main = async () => {
     throw new Error(`unexpected kick event: ${JSON.stringify(published)}`)
   }
 
+  const afterTab = 'publish-after'
+  const afterConnected = waitFor(socket, 'ssh:connected', p => p.tab_id === afterTab)
+  socket.emit('ssh:connect', {
+    session_id: 'publish-after',
+    tab_id: afterTab,
+    host: '127.0.0.1',
+    port: sshPort,
+    username: 'tester',
+    password: 'secret',
+    cols: 80,
+    rows: 24,
+  })
+  const afterSession = await afterConnected
+
   const limited = waitFor(socket, 'ssh:error', p => p.code === 'rate_limited')
   for (let index = 0; index < 11; index += 1) {
     socket.emit('ssh:connect', {
@@ -131,6 +168,15 @@ const main = async () => {
     if (!ack?.ok) throw new Error('admin:unsubscribe failed')
   })
   socket.disconnect()
+  await request(`/api/admin/sessions/${afterSession.session_instance_id}/kick`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-torrus-csrf': csrf.token,
+    },
+    body: JSON.stringify({ generation: afterSession.generation }),
+  })
+  await new Promise(resolve => setTimeout(resolve, 200))
 
   const anonymous = io(url, {
     transports: ['websocket'],

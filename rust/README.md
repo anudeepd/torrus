@@ -174,6 +174,7 @@ export RUSTFLAGS="-Z coverage-options=branch"
 cargo test --lib --bins --tests
 cargo build --features ldap
 cp target/debug/torrus target/debug/torrus-ldap
+touch crates/torrus/src/lib.rs
 cargo build
 cargo build -p torrus --example mock_ssh
 bash scripts/e2e.sh

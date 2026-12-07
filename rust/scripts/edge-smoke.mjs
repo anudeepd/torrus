@@ -68,9 +68,14 @@ const rawRequest = (path, payloads, delays = []) =>
     })
   })
 
-const connect = async (tab = source_tab_id, sid = session_id, password = 'secret') => {
-  const connected = waitFor('ssh:connected', p => p.tab_id === tab)
-  const error = waitFor('ssh:error', p => p.tab_id === tab)
+const connect = async (
+  tab = source_tab_id,
+  sid = session_id,
+  password = 'secret',
+  timeout = 15000,
+) => {
+  const connected = waitFor('ssh:connected', p => p.tab_id === tab, timeout)
+  const error = waitFor('ssh:error', p => p.tab_id === tab, timeout)
   socket.emit('ssh:connect', {
     session_id: sid,
     tab_id: tab,
@@ -551,7 +556,12 @@ const main = async () => {
     disconnect('limit-one', 'limit-a')
     console.log(`edge ${mode} ok`)
   } else if (mode === 'auth-error' || mode === 'auth-timeout') {
-    const result = await connect(source_tab_id, session_id, extra === 'password' ? 'secret' : '')
+    const result = await connect(
+      source_tab_id,
+      session_id,
+      extra === 'password' ? 'secret' : '',
+      60000,
+    )
     assert(!result.ok, `expected auth failure, got ${JSON.stringify(result)}`)
     console.log(`edge ${mode} code=${result.payload.code}`)
     console.log(`edge ${mode} ok`)
