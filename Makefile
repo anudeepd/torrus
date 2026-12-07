@@ -1,8 +1,13 @@
-.PHONY: build dev frontend-dev test lint check verify-assets clean
+WHEEL_VENV ?= .venv-wheel
+
+.PHONY: build frontend dev frontend-dev test lint check verify-assets wheel wheel-ldap install-smoke clean
+
+# Build the frontend bundle.
+frontend:
+	cd frontend && npm ci && npm run build
 
 # Build the frontend bundle and the release binary.
-build:
-	cd frontend && npm ci && npm run build
+build: frontend
 	cd rust && cargo build --release -p torrus
 
 # Run the backend (assumes the Vite dev server runs separately).
@@ -34,5 +39,22 @@ verify-assets:
 
 check: lint test verify-assets
 
+# Build a pip wheel that carries the native binary.
+wheel: frontend $(WHEEL_VENV)/bin/maturin
+	$(WHEEL_VENV)/bin/maturin build --release --manifest-path rust/crates/torrus/Cargo.toml -o dist
+
+$(WHEEL_VENV)/bin/maturin:
+	python3 -m venv $(WHEEL_VENV)
+	$(WHEEL_VENV)/bin/pip install --disable-pip-version-check "maturin>=1.14,<2"
+
+# Build the LDAP-enabled wheel variant. ldapgate is linked into the binary.
+wheel-ldap: frontend $(WHEEL_VENV)/bin/maturin
+	$(WHEEL_VENV)/bin/maturin build --release --features ldap --manifest-path rust/crates/torrus/Cargo.toml -o dist-ldap
+
+# Install the wheel in a throwaway venv and exercise the real binary.
+install-smoke: wheel
+	python3 scripts/smoke_wheel.py dist
+
 clean:
 	cd rust && cargo clean
+	rm -rf dist dist-ldap
