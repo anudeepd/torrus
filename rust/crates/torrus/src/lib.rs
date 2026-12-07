@@ -5,6 +5,8 @@
 //! zero-copy output buffers, and a bounded resource budget for every session
 //! and transfer.
 
+#[cfg(feature = "ldap")]
+pub mod admin;
 pub mod config;
 pub mod error;
 pub mod hostkeys;
@@ -42,6 +44,10 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
     let mut config = config;
     #[cfg(feature = "ldap")]
     let ldap_auth = ldap::build_auth(&mut config)?;
+    #[cfg(feature = "ldap")]
+    let admin_state = ldap_auth
+        .as_ref()
+        .map(|auth| crate::admin::AdminState::new(&config, auth.clone()));
     let config = Arc::new(config);
     let store = Arc::new(HostKeyStore::new(
         config.known_hosts.clone(),
@@ -74,6 +80,12 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
     });
 
     let app = web::router(state, io_layer);
+    #[cfg(feature = "ldap")]
+    let app = if let Some(admin) = admin_state {
+        app.layer(axum::Extension(admin))
+    } else {
+        app
+    };
     #[cfg(feature = "ldap")]
     let app = match ldap_auth {
         Some(auth) => app.layer(axum::middleware::from_fn_with_state(

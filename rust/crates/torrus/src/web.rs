@@ -1,5 +1,7 @@
 //! HTTP surface, static shell, and Socket.IO event handlers.
 
+#[cfg(feature = "ldap")]
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -26,12 +28,16 @@ use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::compression::CompressionLayer;
 use zeroize::Zeroizing;
 
+#[cfg(feature = "ldap")]
+use crate::admin::{AdminState, PolicyError, policy_error};
 use crate::config::Config;
 use crate::error::{SftpError, SshFailure};
 use crate::session::{ConnectRequest, SessionKey, SessionManager, parse_key};
 use crate::sftp::{SftpManager, SftpTab, attachment_disposition};
 use crate::upload::UploadStore;
 use crate::util::{as_str, as_u64, random_token, valid_id};
+#[cfg(feature = "ldap")]
+use ldapgate::AuthUser;
 
 static ASSETS: Dir<'static> = include_dir!("$CARGO_MANIFEST_DIR/../../static");
 
@@ -135,14 +141,45 @@ pub fn router(state: AppState, io_layer: SocketIoLayer) -> Router {
         .route("/sessions/{session_id}/{tab_id}/wait", post(api_wait))
         .layer(DefaultBodyLimit::max(16 * 1024 * 1024));
 
-    let app = Router::new()
+    #[allow(unused_mut)]
+    let mut app = Router::new()
         .route("/", get(serve_shell))
-        .route("/api/config", get(api_config))
-        .route("/api/admin/csrf", get(admin_unavailable))
-        .route(
+        .route("/api/config", get(api_config));
+    #[cfg(feature = "ldap")]
+    {
+        app = app
+            .route("/api/admin/csrf", get(admin_csrf))
+            .route("/api/admin/policy", get(admin_policy))
+            .route("/api/admin/users", get(admin_users).post(admin_add_user))
+            .route(
+                "/api/admin/users/{username}/disable",
+                post(admin_disable_user),
+            )
+            .route(
+                "/api/admin/users/{username}/enable",
+                post(admin_enable_user),
+            )
+            .route("/api/admin/sessions", get(admin_sessions))
+            .route(
+                "/api/admin/sessions/{session_instance_id}/interrupt",
+                post(admin_interrupt),
+            )
+            .route(
+                "/api/admin/sessions/{session_instance_id}/kick",
+                post(admin_kick),
+            )
+            .route("/api/admin/activity", get(admin_activity))
+            .route("/api/admin/retention", get(admin_retention))
+            .route("/api/admin/retention/purge", post(admin_purge));
+    }
+    #[cfg(not(feature = "ldap"))]
+    {
+        app = app.route("/api/admin/csrf", get(admin_unavailable)).route(
             "/api/admin/{*rest}",
             get(admin_unavailable).post(admin_unavailable),
-        )
+        );
+    }
+    let app = app
         .route("/healthz", get(healthz))
         .route("/metrics", get(metrics))
         .route("/sftp/download", get(sftp_download))
@@ -158,14 +195,527 @@ pub fn router(state: AppState, io_layer: SocketIoLayer) -> Router {
         .layer(io_layer)
 }
 
-async fn api_config(State(state): State<AppState>) -> Response {
-    let mut response = Json(state.config.public_config()).into_response();
+async fn api_config(State(state): State<AppState>, request: Request) -> Response {
+    #[cfg(feature = "ldap")]
+    let is_admin = request
+        .extensions()
+        .get::<ldapgate::AuthUser>()
+        .map(|user| state.config.is_admin(&user.username))
+        .unwrap_or(false);
+    #[cfg(not(feature = "ldap"))]
+    let is_admin = {
+        let _ = &request;
+        false
+    };
+    let mut response = Json(state.config.public_config(is_admin)).into_response();
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
 }
 
+#[cfg(feature = "ldap")]
+fn admin_actor(admin: &AdminState, user: Option<&AuthUser>) -> Result<String, Response> {
+    let Some(user) = user else {
+        return Err(api_error(
+            StatusCode::UNAUTHORIZED,
+            "auth_required",
+            "Authentication required.",
+        ));
+    };
+    if !admin.is_admin(&user.username) {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "admin_required",
+            "Administrator access required.",
+        ));
+    }
+    Ok(user.username.clone())
+}
+
+#[cfg(feature = "ldap")]
+fn admin_mutation(
+    admin: &AdminState,
+    user: Option<&AuthUser>,
+    headers: &HeaderMap,
+) -> Result<String, Response> {
+    let actor = admin_actor(admin, user)?;
+    let token = headers
+        .get("x-torrus-csrf")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    if !admin.csrf_valid(&actor, token) {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "csrf_required",
+            "Reload the admin page and retry.",
+        ));
+    }
+    Ok(actor)
+}
+
+#[cfg(feature = "ldap")]
+fn policy_response(error: &PolicyError) -> Response {
+    let (status, body) = policy_error(error);
+    (
+        StatusCode::from_u16(status).unwrap_or(StatusCode::SERVICE_UNAVAILABLE),
+        Json(body),
+    )
+        .into_response()
+}
+
+#[cfg(feature = "ldap")]
+async fn admin_csrf(
+    Extension(admin): Extension<AdminState>,
+    user: Option<Extension<AuthUser>>,
+) -> Response {
+    let actor = match admin_actor(&admin, user.as_ref().map(|Extension(user)| user)) {
+        Ok(actor) => actor,
+        Err(response) => return response,
+    };
+    let (token, expires_in) = admin.csrf_issue(&actor);
+    let secure = if admin.secure_cookies() {
+        "; Secure"
+    } else {
+        ""
+    };
+    let cookie = format!(
+        "torrus_admin_csrf={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={expires_in}{secure}"
+    );
+    let mut response = Json(json!({
+        "ok": true,
+        "token": token,
+        "expires_in": expires_in,
+    }))
+    .into_response();
+    if let Ok(value) = HeaderValue::from_str(&cookie) {
+        response.headers_mut().insert(header::SET_COOKIE, value);
+    }
+    response
+}
+
+#[cfg(feature = "ldap")]
+async fn admin_policy(
+    Extension(admin): Extension<AdminState>,
+    user: Option<Extension<AuthUser>>,
+) -> Response {
+    if let Err(response) = admin_actor(&admin, user.as_ref().map(|Extension(user)| user)) {
+        return response;
+    }
+    match admin.policy_snapshot() {
+        Ok(snapshot) => Json(json!({
+            "ok": true,
+            "fingerprint": snapshot.fingerprint,
+            "allowed_users": snapshot.allowed_users,
+            "pending_users": Vec::<String>::new(),
+            "restart_required": false,
+        }))
+        .into_response(),
+        Err(error) => policy_response(&error),
+    }
+}
+
+#[cfg(feature = "ldap")]
+async fn admin_users(
+    State(state): State<AppState>,
+    Extension(admin): Extension<AdminState>,
+    user: Option<Extension<AuthUser>>,
+) -> Response {
+    if let Err(response) = admin_actor(&admin, user.as_ref().map(|Extension(user)| user)) {
+        return response;
+    }
+    let snapshot = match admin.policy_snapshot() {
+        Ok(snapshot) => snapshot,
+        Err(error) => return policy_response(&error),
+    };
+    let sessions = state.sessions.list();
+    let disabled = admin.disabled_users();
+    let mut usernames: BTreeSet<String> = snapshot.allowed_users.into_iter().collect();
+    for session in &sessions {
+        if !session.owner_ldap_username.is_empty() {
+            usernames.insert(session.owner_ldap_username.clone());
+        }
+    }
+    usernames.extend(disabled.iter().cloned());
+    let items: Vec<Value> = usernames
+        .into_iter()
+        .map(|username| {
+            let active_sessions = sessions
+                .iter()
+                .filter(|session| session.owner_ldap_username.eq_ignore_ascii_case(&username))
+                .count();
+            let policy_state = if disabled.contains(&username.to_ascii_lowercase()) {
+                "disabled"
+            } else {
+                "allowed"
+            };
+            json!({
+                "username": username,
+                "active_sessions": active_sessions,
+                "policy_state": policy_state,
+            })
+        })
+        .collect();
+    Json(json!({
+        "items": items,
+        "observed_at": crate::admin::unix_now(),
+    }))
+    .into_response()
+}
+
+#[cfg(feature = "ldap")]
+async fn admin_sessions(
+    State(state): State<AppState>,
+    Extension(admin): Extension<AdminState>,
+    user: Option<Extension<AuthUser>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    if let Err(response) = admin_actor(&admin, user.as_ref().map(|Extension(user)| user)) {
+        return response;
+    }
+    let limit = params
+        .get("limit")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(100)
+        .clamp(1, 100);
+    let cursor = params
+        .get("cursor")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(0);
+    let mut sessions = state.sessions.list();
+    sessions.sort_by_key(|session| std::cmp::Reverse(session.created_at));
+    let total = sessions.len();
+    let page: Vec<Value> = sessions
+        .iter()
+        .skip(cursor)
+        .take(limit)
+        .map(|session| {
+            json!({
+                "session_instance_id": session.stream_id,
+                "generation": session.generation,
+                "owner_ldap_username": session.owner_ldap_username,
+                "host": session.host,
+                "port": session.port,
+                "username": session.username,
+                "tab_id": session.tab_id,
+                "created_at": session.created_at,
+                "last_activity": session.last_activity,
+            })
+        })
+        .collect();
+    let next_cursor = if cursor + limit < total {
+        Some((cursor + limit).to_string())
+    } else {
+        None
+    };
+    Json(json!({
+        "items": page,
+        "next_cursor": next_cursor,
+        "total": total,
+        "observed_at": crate::admin::unix_now(),
+    }))
+    .into_response()
+}
+
+#[cfg(feature = "ldap")]
+fn session_target(state: &AppState, stream_id: &str) -> Option<(SessionKey, u64)> {
+    state
+        .sessions
+        .list()
+        .into_iter()
+        .find(|session| session.stream_id == stream_id)
+        .map(|session| {
+            (
+                SessionKey::new(session.session_id, session.tab_id),
+                session.generation,
+            )
+        })
+}
+
+#[cfg(feature = "ldap")]
+async fn admin_interrupt(
+    State(state): State<AppState>,
+    Extension(admin): Extension<AdminState>,
+    user: Option<Extension<AuthUser>>,
+    headers: HeaderMap,
+    Path(session_instance_id): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(response) =
+        admin_mutation(&admin, user.as_ref().map(|Extension(user)| user), &headers)
+    {
+        return response;
+    }
+    let Some(generation) = body.get("generation").and_then(Value::as_u64) else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "generation is required.",
+        );
+    };
+    let Some((key, actual_generation)) = session_target(&state, &session_instance_id) else {
+        return api_error(
+            StatusCode::NOT_FOUND,
+            "session_not_found",
+            "Session not found.",
+        );
+    };
+    if actual_generation != generation {
+        return api_error(
+            StatusCode::CONFLICT,
+            "generation_mismatch",
+            "The session changed; refresh the admin console.",
+        );
+    }
+    let result = state.sessions.interrupt(&key).await;
+    let status = match result {
+        crate::session::InterruptResult::Sent => "sent",
+        crate::session::InterruptResult::Queued => "queued",
+        crate::session::InterruptResult::Unknown => "unknown",
+    };
+    Json(json!({
+        "ok": status != "unknown",
+        "status": status,
+        "generation": generation,
+    }))
+    .into_response()
+}
+
+#[cfg(feature = "ldap")]
+async fn admin_kick(
+    State(state): State<AppState>,
+    Extension(admin): Extension<AdminState>,
+    user: Option<Extension<AuthUser>>,
+    headers: HeaderMap,
+    Path(session_instance_id): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(response) =
+        admin_mutation(&admin, user.as_ref().map(|Extension(user)| user), &headers)
+    {
+        return response;
+    }
+    let Some(generation) = body.get("generation").and_then(Value::as_u64) else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "generation is required.",
+        );
+    };
+    let Some((key, actual_generation)) = session_target(&state, &session_instance_id) else {
+        return api_error(
+            StatusCode::NOT_FOUND,
+            "session_not_found",
+            "Session not found.",
+        );
+    };
+    if actual_generation != generation {
+        return api_error(
+            StatusCode::CONFLICT,
+            "generation_mismatch",
+            "The session changed; refresh the admin console.",
+        );
+    }
+    state
+        .sessions
+        .close_session(&key, "Closed by an administrator.")
+        .await;
+    Json(json!({"ok": true, "status": "closed", "generation": generation})).into_response()
+}
+
+#[cfg(feature = "ldap")]
+fn valid_admin_identity(username: &str) -> bool {
+    let username = username.trim();
+    !username.is_empty() && username.len() <= 128 && !username.contains('\0')
+}
+
+#[cfg(feature = "ldap")]
+fn policy_payload(mutation: &crate::admin::PolicyMutation, state: &str) -> Value {
+    json!({
+        "ok": true,
+        "policy_state": state,
+        "restart_required": false,
+        "fingerprint": mutation.fingerprint,
+        "backup_id": mutation.backup_id,
+        "message": format!("User {state}; no restart required."),
+    })
+}
+
+#[cfg(feature = "ldap")]
+async fn admin_add_user(
+    Extension(admin): Extension<AdminState>,
+    user: Option<Extension<AuthUser>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(response) =
+        admin_mutation(&admin, user.as_ref().map(|Extension(user)| user), &headers)
+    {
+        return response;
+    }
+    let username = body.get("username").and_then(Value::as_str).unwrap_or("");
+    if !valid_admin_identity(username) {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "A valid username is required.",
+        );
+    }
+    let expected = body.get("expected_fingerprint").and_then(Value::as_str);
+    match admin.policy_mutate(username.trim(), true, expected) {
+        Ok(mutation) => Json(policy_payload(&mutation, "allowed")).into_response(),
+        Err(error) => policy_response(&error),
+    }
+}
+
+#[cfg(feature = "ldap")]
+async fn admin_enable_user(
+    Extension(admin): Extension<AdminState>,
+    user: Option<Extension<AuthUser>>,
+    headers: HeaderMap,
+    Path(username): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(response) =
+        admin_mutation(&admin, user.as_ref().map(|Extension(user)| user), &headers)
+    {
+        return response;
+    }
+    if !valid_admin_identity(&username) {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "A valid username is required.",
+        );
+    }
+    let expected = body.get("expected_fingerprint").and_then(Value::as_str);
+    match admin.policy_mutate(username.trim(), true, expected) {
+        Ok(mutation) => Json(policy_payload(&mutation, "allowed")).into_response(),
+        Err(error) => policy_response(&error),
+    }
+}
+
+#[cfg(feature = "ldap")]
+async fn admin_disable_user(
+    State(state): State<AppState>,
+    Extension(admin): Extension<AdminState>,
+    user: Option<Extension<AuthUser>>,
+    headers: HeaderMap,
+    Path(username): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(response) =
+        admin_mutation(&admin, user.as_ref().map(|Extension(user)| user), &headers)
+    {
+        return response;
+    }
+    let username = username.trim().to_string();
+    if !valid_admin_identity(&username) {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "A valid username is required.",
+        );
+    }
+    if admin.is_admin(&username) {
+        return api_error(
+            StatusCode::CONFLICT,
+            "admin_protected",
+            "Administrator accounts cannot be disabled.",
+        );
+    }
+    let expected = body.get("expected_fingerprint").and_then(Value::as_str);
+    let mutation = match admin.policy_mutate(&username, false, expected) {
+        Ok(mutation) => mutation,
+        Err(error) => return policy_response(&error),
+    };
+    let mut closed = 0_u64;
+    for session in state.sessions.list() {
+        if session.owner_ldap_username.eq_ignore_ascii_case(&username) {
+            let key = SessionKey::new(session.session_id, session.tab_id);
+            state
+                .sessions
+                .close_session(&key, "Account disabled by an administrator.")
+                .await;
+            closed += 1;
+        }
+    }
+    let mut payload = policy_payload(&mutation, "disabled");
+    if let Some(object) = payload.as_object_mut() {
+        object.insert("revoked_cookies".to_string(), json!(0));
+        object.insert("closed_tabs".to_string(), json!(closed));
+    }
+    Json(payload).into_response()
+}
+
+#[cfg(feature = "ldap")]
+async fn admin_activity(
+    Extension(admin): Extension<AdminState>,
+    user: Option<Extension<AuthUser>>,
+) -> Response {
+    if let Err(response) = admin_actor(&admin, user.as_ref().map(|Extension(user)| user)) {
+        return response;
+    }
+    Json(json!({"items": [], "observed_at": crate::admin::unix_now()})).into_response()
+}
+
+#[cfg(feature = "ldap")]
+async fn admin_retention(
+    Extension(admin): Extension<AdminState>,
+    user: Option<Extension<AuthUser>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    if let Err(response) = admin_actor(&admin, user.as_ref().map(|Extension(user)| user)) {
+        return response;
+    }
+    let days = params
+        .get("older_than_days")
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(30)
+        .clamp(7, 3650);
+    Json(json!({
+        "cutoff_days": days,
+        "minimum_age_days": 7,
+        "eligible_count": 0,
+        "terminal_rows_only": true,
+        "admin_events_retained": true,
+        "observed_at": crate::admin::unix_now(),
+    }))
+    .into_response()
+}
+
+#[cfg(feature = "ldap")]
+async fn admin_purge(
+    Extension(admin): Extension<AdminState>,
+    user: Option<Extension<AuthUser>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(response) =
+        admin_mutation(&admin, user.as_ref().map(|Extension(user)| user), &headers)
+    {
+        return response;
+    }
+    let Some(days) = body.get("older_than_days").and_then(Value::as_u64) else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "older_than_days is required.",
+        );
+    };
+    if !(7..=3650).contains(&days)
+        || body.get("confirmation").and_then(Value::as_str) != Some("PURGE")
+    {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "confirmation_required",
+            "Type PURGE and choose retention between 7 and 3650 days.",
+        );
+    }
+    Json(json!({"ok": true, "removed": 0, "older_than_days": days})).into_response()
+}
+
+#[allow(dead_code)]
 async fn admin_unavailable() -> Response {
     api_error(
         StatusCode::NOT_IMPLEMENTED,
@@ -473,6 +1023,7 @@ async fn api_create_session(
         cols,
         rows,
         capture: body.get("capture").and_then(Value::as_bool).unwrap_or(true),
+        owner: String::new(),
     };
     match state.sessions.connect_api(request).await {
         Ok(session) => Json(json!({
@@ -884,6 +1435,15 @@ pub fn on_connect(socket: SocketRef, state: AppState) {
             }
             let cols = as_u64(data.get("cols"), 220).min(1000) as u32;
             let rows = as_u64(data.get("rows"), 50).min(1000) as u32;
+            #[cfg(feature = "ldap")]
+            let owner = socket
+                .req_parts()
+                .extensions
+                .get::<ldapgate::AuthUser>()
+                .map(|user| user.username.clone())
+                .unwrap_or_default();
+            #[cfg(not(feature = "ldap"))]
+            let owner = String::new();
             let request = crate::session::ConnectRequest {
                 key: key.clone(),
                 host: host.clone(),
@@ -893,6 +1453,7 @@ pub fn on_connect(socket: SocketRef, state: AppState) {
                 cols,
                 rows,
                 capture: state.config.capture_sessions,
+                owner,
             };
             match state.sessions.connect(&socket, request).await {
                 Ok(session) => {

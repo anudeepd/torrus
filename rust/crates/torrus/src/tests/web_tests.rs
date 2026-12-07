@@ -84,6 +84,7 @@ fn test_state_with_private(allow_private_hosts: bool) -> (AppState, tempfile::Te
         connect_timeout: Duration::from_secs(1),
         max_sessions: 2,
         upload_max_sessions: 2,
+        admin_users: vec!["alice".to_string()],
         ..crate::config::Config::default()
     };
     let config = Arc::new(config);
@@ -110,7 +111,11 @@ fn token_headers() -> HeaderMap {
 #[tokio::test]
 async fn config_health_metrics_and_admin_routes_respond() {
     let (state, _dir) = test_state();
-    let config = api_config(State(state.clone())).await;
+    let config = api_config(
+        State(state.clone()),
+        Request::builder().body(Body::empty()).unwrap(),
+    )
+    .await;
     assert_eq!(config.status(), StatusCode::OK);
     assert_eq!(config.headers()[header::CACHE_CONTROL], "no-store");
     assert_eq!(
@@ -803,4 +808,171 @@ async fn shell_fallback_and_security_headers_are_covered() {
         response.headers()[header::CACHE_CONTROL],
         HASHED_ASSET_CACHE_CONTROL
     );
+}
+
+#[cfg(feature = "ldap")]
+mod admin_api {
+    use super::*;
+    use crate::admin::AdminState;
+    use ldapgate::{AuthMethod, AuthUser};
+
+    const YAML: &str = r#"
+ldap:
+  url: ldaps://ldap.example.com:636
+  bind_dn: cn=svc,dc=example,dc=com
+  bind_password: secret
+  base_dn: dc=example,dc=com
+  user_filter: "(uid={username})"
+  allowed_users: [alice]
+proxy:
+  secret_key: "p8Kq2vN7xR4mT9wY6cJ3hF5sD1aL0zB8"
+  secure_cookies: false
+  idle_timeout: 900
+"#;
+
+    fn auth_user(name: &str) -> AuthUser {
+        AuthUser {
+            username: name.to_string(),
+            display_name: None,
+            groups: Vec::new(),
+            method: AuthMethod::Session,
+        }
+    }
+
+    fn fixture() -> (tempfile::TempDir, AdminState, AppState) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ldapgate.yaml");
+        std::fs::write(&path, YAML).unwrap();
+        let ldap = ldapgate::Config::from_path(&path).unwrap();
+        let auth = ldapgate::AuthState::from_config(ldap).unwrap();
+        let (state, _state_dir) = test_state();
+        let config = Config {
+            ldap_config: Some(path),
+            admin_users: vec!["alice".to_string()],
+            ..(*state.config).clone()
+        };
+        let admin = AdminState::new(&config, auth);
+        (dir, admin, state)
+    }
+
+    #[tokio::test]
+    async fn admin_policy_users_and_csrf_round_trip() {
+        let (_dir, admin, state) = fixture();
+        let policy = super::super::admin_policy(
+            Extension(admin.clone()),
+            Some(Extension(auth_user("alice"))),
+        )
+        .await;
+        assert_eq!(policy.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(policy.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        let fingerprint = value["fingerprint"].as_str().unwrap().to_string();
+        assert_eq!(value["allowed_users"], json!(["alice"]));
+
+        let csrf = super::super::admin_csrf(
+            Extension(admin.clone()),
+            Some(Extension(auth_user("alice"))),
+        )
+        .await;
+        assert_eq!(csrf.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(csrf.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        let token = value["token"].as_str().unwrap();
+        assert!(admin.csrf_valid("alice", token));
+
+        let mut headers = HeaderMap::new();
+        headers.insert("x-torrus-csrf", HeaderValue::from_str(token).unwrap());
+        let added = super::super::admin_add_user(
+            Extension(admin.clone()),
+            Some(Extension(auth_user("alice"))),
+            headers,
+            Json(json!({"username": "bob", "expected_fingerprint": fingerprint})),
+        )
+        .await;
+        assert_eq!(added.status(), StatusCode::OK);
+
+        let users = super::super::admin_users(
+            State(state),
+            Extension(admin),
+            Some(Extension(auth_user("alice"))),
+        )
+        .await;
+        assert_eq!(users.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(users.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert!(
+            value["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["username"] == "bob")
+        );
+    }
+
+    #[tokio::test]
+    async fn admin_endpoints_reject_non_admins_and_bad_csrf() {
+        let (_dir, admin, state) = fixture();
+        let policy =
+            super::super::admin_policy(Extension(admin.clone()), Some(Extension(auth_user("bob"))))
+                .await;
+        assert_eq!(policy.status(), StatusCode::FORBIDDEN);
+
+        let mut headers = HeaderMap::new();
+        headers.insert("x-torrus-csrf", HeaderValue::from_static("wrong"));
+        let added = super::super::admin_add_user(
+            Extension(admin),
+            Some(Extension(auth_user("alice"))),
+            headers,
+            Json(json!({"username": "bob"})),
+        )
+        .await;
+        assert_eq!(added.status(), StatusCode::FORBIDDEN);
+
+        let config = super::super::api_config(
+            State(state),
+            Request::builder().body(Body::empty()).unwrap(),
+        )
+        .await;
+        let body = axum::body::to_bytes(config.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["is_admin"], false);
+    }
+
+    #[tokio::test]
+    async fn admin_is_admin_per_request_and_sessions_start_empty() {
+        let (_dir, admin, state) = fixture();
+        let mut request = Request::builder().body(Body::empty()).unwrap();
+        let _ = admin;
+        request.extensions_mut().insert(auth_user("alice"));
+        let config = super::super::api_config(State(state.clone()), request).await;
+        let body = axum::body::to_bytes(config.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["is_admin"], true);
+        assert_eq!(value["ldap_enabled"], false);
+
+        let sessions = super::super::admin_sessions(
+            State(state),
+            Extension(admin),
+            Some(Extension(auth_user("alice"))),
+            Query(HashMap::new()),
+        )
+        .await;
+        assert_eq!(sessions.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(sessions.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["items"], json!([]));
+        assert_eq!(value["total"], 0);
+    }
 }

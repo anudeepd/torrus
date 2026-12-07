@@ -40,6 +40,7 @@ fn request(key: &str, host: &str) -> ConnectRequest {
         cols: 80,
         rows: 24,
         capture: false,
+        owner: String::new(),
     }
 }
 

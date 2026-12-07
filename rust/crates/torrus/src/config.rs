@@ -77,6 +77,8 @@ pub struct Config {
     pub ldap_enabled: bool,
     /// Idle timeout reported to the browser, in seconds.
     pub ldap_idle_timeout: u64,
+    /// LDAP usernames allowed into the admin console.
+    pub admin_users: Vec<String>,
 }
 
 impl Default for Config {
@@ -124,6 +126,15 @@ impl Default for Config {
             ldap_config: std::env::var_os("TORRUS_LDAP_CONFIG").map(PathBuf::from),
             ldap_enabled: false,
             ldap_idle_timeout: 0,
+            admin_users: std::env::var("TORRUS_ADMIN_USERS")
+                .map(|value| {
+                    value
+                        .split(',')
+                        .map(|user| user.trim().to_ascii_lowercase())
+                        .filter(|user| !user.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default(),
         }
     }
 }
@@ -272,13 +283,18 @@ pub struct PublicConfig {
 
 impl Config {
     /// Everything the frontend is allowed to know about server policy.
-    pub fn public_config(&self) -> PublicConfig {
+    pub fn public_config(&self, is_admin: bool) -> PublicConfig {
         PublicConfig {
             ldap_enabled: self.ldap_enabled,
             ldap_idle_timeout: self.ldap_idle_timeout,
-            is_admin: false,
+            is_admin,
             version: env!("CARGO_PKG_VERSION"),
         }
+    }
+
+    pub fn is_admin(&self, username: &str) -> bool {
+        let username = username.trim().to_ascii_lowercase();
+        !username.is_empty() && self.admin_users.iter().any(|user| user == &username)
     }
 }
 
