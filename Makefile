@@ -6,9 +6,9 @@ WHEEL_VENV ?= .venv-wheel
 frontend:
 	cd frontend && npm ci && npm run build
 
-# Build the frontend bundle and the release binary.
+# Build the frontend bundle and the deployable release binary.
 build: frontend
-	cd rust && cargo build --release -p torrus
+	cd rust && cargo build --release -p torrus --features ldap
 
 # Run the backend (assumes the Vite dev server runs separately).
 dev:

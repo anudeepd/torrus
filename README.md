@@ -37,7 +37,7 @@ frontend works through ordinary reverse proxies without a special transport.
   Prometheus metrics, graceful shutdown, and optional file logging.
 - Bearer-token agent API (`/api/v1`) with create, input, output, resize,
   interrupt, capture, wait, delete, and a lifecycle SSE stream.
-- Optional embedded LDAP authentication, built with `--features ldap`: login
+- Embedded LDAP authentication, compiled into release builds and wheels: login
   form, signed session cookies, Basic auth for CLI clients, allowlist or group
   checks, and in-process authentication. There is no LDAP sidecar or proxy hop.
 - LDAP admin console for allowlist policy, users, live sessions, interrupt,

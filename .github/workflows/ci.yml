@@ -42,7 +42,7 @@ jobs:
       - name: Lint LDAP feature
         run: cargo clippy --all-targets --features ldap -- -D warnings
       - name: Build release
-        run: cargo build --release -p torrus
+        run: cargo build --release -p torrus --features ldap
 
   frontend:
     name: Frontend
