@@ -84,7 +84,7 @@ fn cli_overrides_replace_every_optional_field() {
 
 #[test]
 fn public_config_is_stable() {
-    let config = public_config();
+    let config = Config::default().public_config();
     assert!(!config.ldap_enabled);
     assert_eq!(config.ldap_idle_timeout, 0);
     assert!(!config.is_admin);

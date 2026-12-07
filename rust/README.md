@@ -60,13 +60,15 @@ torrus serve --log-file /var/log/torrus.log
   buffers. Every limit has an environment override.
 - TLS, security headers, CSP nonce, immutable asset caching, health and
   Prometheus metrics endpoints, graceful shutdown, optional file logging.
+- Optional embedded LDAP authentication with `--features ldap`: login form,
+  signed sessions, Basic auth, allowlist or group checks. No LDAP sidecar.
 
 ## Not in this backend
 
-LDAP, the admin console, and the command/SFTP audit store are not part
-of this build. `--ldap-config` and `TORRUS_LDAP_CONFIG` fail closed with a clear
-message rather than silently serving unauthenticated terminals. They remain
-future work.
+The admin console and the command/SFTP audit store are not part of this build.
+LDAP requires building with `--features ldap`; the default binary fails closed
+when `--ldap-config` or `TORRUS_LDAP_CONFIG` is set rather than silently serving
+unauthenticated terminals.
 
 Also still ahead: per-web-user SSH keys/quotas (needs the account model),
 ProxyJump/ProxyCommand (explicitly refused for now), port forwarding,

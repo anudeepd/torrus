@@ -8,6 +8,8 @@
 pub mod config;
 pub mod error;
 pub mod hostkeys;
+#[cfg(feature = "ldap")]
+pub mod ldap;
 pub mod netcheck;
 pub mod output;
 pub mod session;
@@ -36,6 +38,10 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
     if config.tls_key.is_some() != config.tls_cert.is_some() {
         anyhow::bail!("--ssl-keyfile and --ssl-certfile must be provided together");
     }
+    #[cfg(feature = "ldap")]
+    let mut config = config;
+    #[cfg(feature = "ldap")]
+    let ldap_auth = ldap::build_auth(&mut config)?;
     let config = Arc::new(config);
     let store = Arc::new(HostKeyStore::new(
         config.known_hosts.clone(),
@@ -68,6 +74,14 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
     });
 
     let app = web::router(state, io_layer);
+    #[cfg(feature = "ldap")]
+    let app = match ldap_auth {
+        Some(auth) => app.layer(axum::middleware::from_fn_with_state(
+            auth,
+            ldapgate::middleware,
+        )),
+        None => app,
+    };
     let addr = SocketAddr::new(config.bind_host, config.bind_port);
     let handle = axum_server::Handle::new();
 

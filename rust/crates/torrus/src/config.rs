@@ -69,6 +69,14 @@ pub struct Config {
     pub api_token: Option<String>,
     /// Maintain terminal state for browser sessions (enables capture/search).
     pub capture_sessions: bool,
+
+    /// LDAPGate-compatible YAML file. Embedded LDAP auth starts when set and
+    /// the `ldap` feature is compiled in.
+    pub ldap_config: Option<PathBuf>,
+    /// Set at startup when the embedded LDAP layer is active.
+    pub ldap_enabled: bool,
+    /// Idle timeout reported to the browser, in seconds.
+    pub ldap_idle_timeout: u64,
 }
 
 impl Default for Config {
@@ -113,6 +121,9 @@ impl Default for Config {
                 .ok()
                 .filter(|value| !value.is_empty()),
             capture_sessions: env_flag("TORRUS_CAPTURE", false),
+            ldap_config: std::env::var_os("TORRUS_LDAP_CONFIG").map(PathBuf::from),
+            ldap_enabled: false,
+            ldap_idle_timeout: 0,
         }
     }
 }
@@ -259,12 +270,15 @@ pub struct PublicConfig {
     pub version: &'static str,
 }
 
-pub fn public_config() -> PublicConfig {
-    PublicConfig {
-        ldap_enabled: false,
-        ldap_idle_timeout: 0,
-        is_admin: false,
-        version: env!("CARGO_PKG_VERSION"),
+impl Config {
+    /// Everything the frontend is allowed to know about server policy.
+    pub fn public_config(&self) -> PublicConfig {
+        PublicConfig {
+            ldap_enabled: self.ldap_enabled,
+            ldap_idle_timeout: self.ldap_idle_timeout,
+            is_admin: false,
+            version: env!("CARGO_PKG_VERSION"),
+        }
     }
 }
 
