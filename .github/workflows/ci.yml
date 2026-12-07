@@ -68,6 +68,24 @@ jobs:
         run: cargo test --features ldap
       - name: Build release
         run: cargo build --release -p torrus --features ldap
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: build
+          args: --release --manifest-path rust/crates/torrus/Cargo.toml --out dist
+      - name: Smoke-test the wheel without LDAP
+        run: node scripts/smoke-wheel.mjs dist
+      - name: Smoke-test the wheel with LDAP configured
+        run: node scripts/smoke-wheel.mjs dist --ldap
+      - uses: actions/upload-artifact@v4
+        with:
+          name: torrus-wheel-windows
+          path: dist/*.whl
 
   frontend:
     name: Frontend
