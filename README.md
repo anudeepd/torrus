@@ -40,6 +40,8 @@ frontend works through ordinary reverse proxies without a special transport.
 - Optional embedded LDAP authentication, built with `--features ldap`: login
   form, signed session cookies, Basic auth for CLI clients, allowlist or group
   checks, and in-process authentication. There is no LDAP sidecar or proxy hop.
+- LDAP admin console for allowlist policy, users, live sessions, interrupt and
+  kick. Set `TORRUS_ADMIN_USERS=alice,bob` in addition to the LDAP config.
 
 ## Quick start
 
@@ -92,7 +94,12 @@ in its own app name and cookie name, and keeps `/healthz`, `/metrics`, and
 `/api/v1` reachable without a browser session.
 
 Browsers get a login form and a signed session cookie. Scripts and WebDAV-style
-clients can use HTTP Basic credentials. When Torrus sits behind a TLS proxy, set
+clients can use HTTP Basic credentials.
+
+Set `TORRUS_ADMIN_USERS` to a comma-separated list of LDAP usernames to enable
+the admin console. The console manages the allowlist, lists live sessions, and
+can interrupt or kick them. Policy writes are atomic, keep bounded backups, and
+apply to new logins without a restart. When Torrus sits behind a TLS proxy, set
 `proxy.secure_cookies: true` and list the proxy in `proxy.trusted_proxies` so
 `X-Forwarded-Proto: https` is trusted. For plain-HTTP development only, set
 `secure_cookies: false`.
@@ -209,10 +216,13 @@ screenshots.
 
 ## Current scope
 
-The admin console and the command/SFTP audit store are not part of this backend.
-LDAP is available only when Torrus is built with `--features ldap`; without that
-feature, `--ldap-config` and `TORRUS_LDAP_CONFIG` fail closed with a clear message
-instead of serving unauthenticated terminals.
+The command/SFTP audit store and trusted-proxy authentication mode are not part
+of this backend yet. The admin console covers LDAP policy, users, live sessions,
+interrupt and kick; its activity and retention views stay empty until the audit
+store port lands. LDAP is available only when Torrus is built with
+`--features ldap`; without that feature, `--ldap-config` and
+`TORRUS_LDAP_CONFIG` fail closed with a clear message instead of serving
+unauthenticated terminals.
 
 ProxyJump/ProxyCommand, port forwarding, application-level per-IP throttling,
 server-side layout sync, shell integration/notifications, and HA/session

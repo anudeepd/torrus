@@ -74,6 +74,8 @@ pub struct ConnectRequest {
     pub cols: u32,
     pub rows: u32,
     pub capture: bool,
+    /// LDAP identity that owns this tab, when embedded auth is active.
+    pub owner: String,
 }
 
 impl std::fmt::Debug for ConnectRequest {
@@ -86,6 +88,7 @@ impl std::fmt::Debug for ConnectRequest {
             .field("password", &"<redacted>")
             .field("cols", &self.cols)
             .field("rows", &self.rows)
+            .field("owner", &self.owner)
             .finish()
     }
 }
@@ -95,6 +98,7 @@ pub struct Session {
     pub host: String,
     pub port: u16,
     pub username: String,
+    pub owner: String,
     pub stream_id: String,
     pub generation: u64,
     pub created_at: SystemTime,
@@ -156,6 +160,9 @@ pub struct SessionInfo {
     pub host: String,
     pub port: u16,
     pub username: String,
+    pub owner_ldap_username: String,
+    pub created_at: u64,
+    pub last_activity: u64,
     pub rows: u32,
     pub cols: u32,
     pub attached: usize,
@@ -417,6 +424,13 @@ impl Session {
             host: self.host.clone(),
             port: self.port,
             username: self.username.clone(),
+            owner_ldap_username: self.owner.clone(),
+            created_at: self
+                .created_at
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_secs())
+                .unwrap_or(0),
+            last_activity: self.last_activity.load(Ordering::Relaxed),
             rows: self.rows.load(Ordering::Relaxed),
             cols: self.cols.load(Ordering::Relaxed),
             attached: self.attached_count(),
@@ -676,6 +690,7 @@ impl SessionManager {
                 cols: session.cols,
                 rows: session.rows,
                 capture: session.capture,
+                owner: String::new(),
             };
             match self.connect_api(request).await {
                 Ok(_) => tracing::info!(key = %key, "restored persisted session"),
@@ -944,6 +959,7 @@ impl SessionManager {
             cols,
             rows,
             capture: source.capture_enabled(),
+            owner: source.owner.clone(),
         };
         let session = self
             .register(
@@ -991,6 +1007,7 @@ impl SessionManager {
             host: req.host,
             port: req.port,
             username: req.username,
+            owner: req.owner,
             stream_id: random_token(18),
             generation: self.next_generation(),
             created_at: SystemTime::now(),
