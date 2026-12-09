@@ -232,3 +232,38 @@ async fn api_v1_allows_bearer_auth_and_metrics_require_ldap_session() {
         .unwrap();
     assert_eq!(api_ok.status(), StatusCode::OK);
 }
+
+#[test]
+fn render_login_page_renders_theme_and_escapes_fields() {
+    let plain = render_login_page(&ldapgate::LoginRender {
+        app_name: "Torrus",
+        action: "/_auth/login",
+        csrf: "csrf-token",
+        redirect: "",
+        error: None,
+        nonce: "nonce-1",
+    });
+    assert!(plain.contains("<title>Sign in — Torrus</title>"));
+    assert!(plain.contains("torrus:login:username"));
+    assert!(plain.contains("const hasError = false;"));
+    assert!(plain.contains("autofocus"));
+    assert!(!plain.contains("name=\"redirect\""));
+    assert!(!plain.contains("class=\"error\" id=\"login-error\""));
+
+    let with_error = render_login_page(&ldapgate::LoginRender {
+        app_name: "Torrus <Prod>",
+        action: "/_auth/login?a=1&b=2",
+        csrf: "tok\"'&<>",
+        redirect: "/admin?x=\"1\"&y='2'",
+        error: Some("Bad <creds> & \"quote\""),
+        nonce: "nonce<>",
+    });
+    assert!(with_error.contains("Torrus &lt;Prod&gt;"));
+    assert!(with_error.contains("action=\"/_auth/login?a=1&amp;b=2\""));
+    assert!(with_error.contains("Bad &lt;creds&gt; &amp; &quot;quote&quot;"));
+    assert!(
+        with_error.contains("name=\"redirect\" value=\"/admin?x=&quot;1&quot;&amp;y=&#39;2&#39;\"")
+    );
+    assert!(with_error.contains("const hasError = true;"));
+    assert!(with_error.contains("aria-describedby=\"login-error\""));
+}

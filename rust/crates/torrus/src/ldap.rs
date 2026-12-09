@@ -4,6 +4,8 @@
 //! logout routes, issues signed session cookies, and injects the authenticated
 //! user before Torrus handlers see the request.
 
+use std::sync::Arc;
+
 use anyhow::Context as _;
 
 use crate::config::Config;
@@ -30,9 +32,75 @@ pub fn build_auth(config: &mut Config) -> anyhow::Result<Option<ldapgate::AuthSt
     augment_ldap_config(&mut ldap);
     config.ldap_enabled = true;
     config.ldap_idle_timeout = ldap.proxy.idle_timeout;
-    let auth =
-        ldapgate::AuthState::from_config(ldap).context("building embedded LDAP authentication")?;
+    let auth = ldapgate::AuthState::from_config(ldap)
+        .context("building embedded LDAP authentication")?
+        .with_login_renderer(Arc::new(render_login_page));
     Ok(Some(auth))
+}
+
+const LOGIN_TEMPLATE: &str = include_str!("../templates/login.html");
+
+const ERROR_BLOCK_PREFIX: &str = r#"
+      <div class="error" id="login-error" role="alert" tabindex="-1">
+        <svg class="error-icon" aria-hidden="true" width="14" height="14" viewBox="0 0 15 15" fill="none">
+          <path d="M7.5 1a6.5 6.5 0 1 0 0 13A6.5 6.5 0 0 0 7.5 1ZM7 4.5a.5.5 0 0 1 1 0v4a.5.5 0 0 1-1 0v-4Zm.5 6.5a.75.75 0 1 1 0-1.5.75.75 0 0 1 0 1.5Z" fill="currentColor"/>
+        </svg>
+        <span>"#;
+
+const ERROR_BLOCK_SUFFIX: &str = r#"</span>
+      </div>
+"#;
+
+fn escape_html(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&#39;"),
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
+}
+
+pub fn render_login_page(context: &ldapgate::LoginRender<'_>) -> String {
+    let error_block = match context.error {
+        Some(message) => format!(
+            "{ERROR_BLOCK_PREFIX}{}{ERROR_BLOCK_SUFFIX}",
+            escape_html(message)
+        ),
+        None => String::new(),
+    };
+    let redirect_input = if context.redirect.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<input type=\"hidden\" name=\"redirect\" value=\"{}\">",
+            escape_html(context.redirect)
+        )
+    };
+    let (username_attrs, password_attrs, has_error) = if context.error.is_some() {
+        (
+            " aria-describedby=\"login-error\" aria-invalid=\"true\"",
+            " aria-describedby=\"login-error\" aria-invalid=\"true\"",
+            "true",
+        )
+    } else {
+        (" autofocus", "", "false")
+    };
+    LOGIN_TEMPLATE
+        .replace("__APP_NAME__", &escape_html(context.app_name))
+        .replace("__CSRF_NONCE__", &escape_html(context.nonce))
+        .replace("__ERROR_BLOCK__", &error_block)
+        .replace("__LOGIN_PATH__", &escape_html(context.action))
+        .replace("__REDIRECT_INPUT__", &redirect_input)
+        .replace("__CSRF_TOKEN__", &escape_html(context.csrf))
+        .replace("__USERNAME_ATTRS__", username_attrs)
+        .replace("__PASSWORD_ATTRS__", password_attrs)
+        .replace("__HAS_ERROR__", has_error)
 }
 
 fn augment_ldap_config(config: &mut ldapgate::Config) {

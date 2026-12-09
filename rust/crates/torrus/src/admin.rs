@@ -90,8 +90,8 @@ impl From<std::io::Error> for PolicyError {
     }
 }
 
-impl From<serde_yaml::Error> for PolicyError {
-    fn from(error: serde_yaml::Error) -> Self {
+impl From<serde_norway::Error> for PolicyError {
+    fn from(error: serde_norway::Error) -> Self {
         Self::Invalid(format!("LDAP configuration is not valid YAML: {error}"))
     }
 }
@@ -184,24 +184,15 @@ impl AdminState {
             allowed.retain(|user| user.to_ascii_lowercase() != folded);
         }
         set_allowed_users(&mut document, &allowed);
-        let rendered = serde_yaml::to_string(&document).expect("policy documents always serialize");
+        let rendered =
+            serde_norway::to_string(&document).expect("policy documents always serialize");
         let backup_id = backup_name(path, &current);
         let backup = path.with_file_name(&backup_id);
-        std::fs::copy(path, &backup)?;
-        restrict_permissions(&backup)?;
-        let temp = path.with_file_name(format!(
-            ".{}.{}",
-            path.file_name()
-                .map(|name| name.to_string_lossy())
-                .unwrap_or_default(),
-            std::process::id()
-        ));
-        std::fs::write(&temp, rendered.as_bytes())?;
-        restrict_permissions(&temp)?;
-        std::fs::rename(&temp, path)?;
+        write_private_file(&backup, &raw)?;
+        write_temp_and_rename(path, rendered.as_bytes())?;
         prune_backups(path);
         if let Err(error) = auth.replace_allowed_users(&allowed) {
-            std::fs::write(path, &raw)?;
+            let _ = write_temp_and_rename(path, &raw);
             return Err(PolicyError::Unavailable(format!(
                 "LDAP configuration could not be applied live: {error}"
             )));
@@ -260,7 +251,7 @@ impl AdminState {
         self.inner
             .auth
             .as_ref()
-            .map(|auth| auth.sessions().revoke_user(username))
+            .map(|auth| auth.revoke_user(username))
             .unwrap_or(0)
     }
 
@@ -347,31 +338,21 @@ fn save_disabled(path: &Path, users: &HashSet<String>) -> std::io::Result<()> {
     let mut list: Vec<&String> = users.iter().collect();
     list.sort();
     let json = serde_json::to_vec(&list).map_err(std::io::Error::other)?;
-    let temp = path.with_file_name(format!(
-        ".{}.{}",
-        path.file_name()
-            .map(|name| name.to_string_lossy())
-            .unwrap_or_default(),
-        std::process::id()
-    ));
-    std::fs::write(&temp, json)?;
-    restrict_permissions(&temp)?;
-    std::fs::rename(&temp, path)?;
-    Ok(())
+    write_temp_and_rename(path, &json)
 }
 
-fn read_policy(path: &Path) -> Result<(Vec<u8>, serde_yaml::Value), PolicyError> {
+fn read_policy(path: &Path) -> Result<(Vec<u8>, serde_norway::Value), PolicyError> {
     if path.is_symlink() {
         return Err(PolicyError::Unavailable(
             "LDAP configuration symlinks are not supported".to_string(),
         ));
     }
     let raw = std::fs::read(path)?;
-    let document: serde_yaml::Value = serde_yaml::from_slice(&raw)?;
+    let document: serde_norway::Value = serde_norway::from_slice(&raw)?;
     Ok((raw, document))
 }
 
-fn allowed_users(document: &serde_yaml::Value) -> Result<Vec<String>, PolicyError> {
+fn allowed_users(document: &serde_norway::Value) -> Result<Vec<String>, PolicyError> {
     let ldap = document
         .get("ldap")
         .ok_or_else(|| PolicyError::Invalid("LDAP configuration must contain ldap".to_string()))?;
@@ -383,24 +364,24 @@ fn allowed_users(document: &serde_yaml::Value) -> Result<Vec<String>, PolicyErro
     })?;
     Ok(sequence
         .iter()
-        .filter_map(serde_yaml::Value::as_str)
+        .filter_map(serde_norway::Value::as_str)
         .map(str::trim)
         .filter(|user| !user.is_empty())
         .map(str::to_string)
         .collect())
 }
 
-fn set_allowed_users(document: &mut serde_yaml::Value, allowed: &[String]) {
+fn set_allowed_users(document: &mut serde_norway::Value, allowed: &[String]) {
     let ldap = document
         .get_mut("ldap")
-        .and_then(serde_yaml::Value::as_mapping_mut)
+        .and_then(serde_norway::Value::as_mapping_mut)
         .expect("allowed_users validated the ldap mapping");
     ldap.insert(
-        serde_yaml::Value::String("allowed_users".to_string()),
-        serde_yaml::Value::Sequence(
+        serde_norway::Value::String("allowed_users".to_string()),
+        serde_norway::Value::Sequence(
             allowed
                 .iter()
-                .map(|user| serde_yaml::Value::String(user.clone()))
+                .map(|user| serde_norway::Value::String(user.clone()))
                 .collect(),
         ),
     );
@@ -453,14 +434,42 @@ fn prune_backups(path: &Path) {
 }
 
 #[cfg(unix)]
-fn restrict_permissions(path: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+fn open_private_file(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
 }
 
 #[cfg(not(unix))]
-fn restrict_permissions(_path: &Path) -> std::io::Result<()> {
-    Ok(())
+fn open_private_file(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut file = open_private_file(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+fn write_temp_and_rename(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .unwrap_or_default();
+    let temp = path.with_file_name(format!(".{name}.{}", std::process::id()));
+    write_private_file(&temp, bytes)?;
+    std::fs::rename(&temp, path)
 }
 
 pub fn unix_now() -> u64 {

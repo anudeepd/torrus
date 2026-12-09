@@ -178,7 +178,8 @@ fn backups_are_pruned_and_admin_identity_is_case_insensitive() {
 fn policy_errors_map_and_display() {
     let io = PolicyError::from(std::io::Error::new(std::io::ErrorKind::NotFound, "missing"));
     assert!(io.to_string().contains("cannot be accessed"));
-    let yaml = PolicyError::from(serde_yaml::from_str::<serde_yaml::Value>("[bad").unwrap_err());
+    let yaml =
+        PolicyError::from(serde_norway::from_str::<serde_norway::Value>("[bad").unwrap_err());
     assert!(yaml.to_string().contains("not valid YAML"));
     let conflict = PolicyError::Conflict("conflict".to_string());
     assert_eq!(format!("{conflict}"), "conflict");
