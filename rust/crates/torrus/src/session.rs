@@ -863,7 +863,7 @@ impl SessionManager {
         let ssh =
             tokio::task::spawn_blocking(move || ssh_config::resolve(&ssh_config_path, &ssh_host))
                 .await
-                .map_err(|_| SshFailure::new("ssh_error", "SSH config resolution failed."))?;
+                .expect("ssh config resolution task panicked");
         if let Some(jump) = &ssh.proxy_jump {
             return Err(SshFailure::new(
                 "proxy_jump_unsupported",

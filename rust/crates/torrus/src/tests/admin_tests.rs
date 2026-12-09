@@ -261,8 +261,10 @@ fn revoke_restore_and_disabled_sidecar_failures() {
     assert_eq!(without_auth.revoke_user("bob"), 0);
     without_auth.set_disabled("bob", true);
 
+    assert!(!admin.is_user_revoked("   "));
     std::fs::create_dir(path.with_file_name("ldapgate.yaml.disabled.json")).unwrap();
     admin.set_disabled("bob", true);
+    assert!(admin.is_user_revoked("BOB"));
 }
 
 #[test]

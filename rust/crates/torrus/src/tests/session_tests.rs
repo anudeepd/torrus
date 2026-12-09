@@ -350,3 +350,25 @@ async fn relative_sessions_files_use_the_current_directory() {
         .await;
     let _ = std::fs::remove_file(&name);
 }
+
+#[tokio::test]
+async fn connect_timeout_maps_to_timeout_error() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let dir = tempfile::tempdir().unwrap();
+    let config = Arc::new(Config {
+        known_hosts: dir.path().join("known_hosts"),
+        sessions_file: dir.path().join("sessions.json"),
+        allow_private_hosts: true,
+        connect_timeout: std::time::Duration::from_millis(20),
+        max_sessions: 2,
+        max_sessions_per_sid: 2,
+        ..Config::default()
+    });
+    let store = Arc::new(HostKeyStore::new(config.known_hosts.clone(), false));
+    let manager = SessionManager::new(config, store);
+    let mut req = request("timeout", "127.0.0.1");
+    req.port = port;
+    let err = manager.connect_api(req).await.err().unwrap();
+    assert_eq!(err.code, "timeout");
+}

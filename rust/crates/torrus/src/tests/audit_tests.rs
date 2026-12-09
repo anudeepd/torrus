@@ -285,6 +285,11 @@ fn default_path_uses_the_environment_override() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("override.db");
     let old = std::env::var_os("TORRUS_AUDIT_DB");
+    unsafe { std::env::remove_var("TORRUS_AUDIT_DB") };
+    assert_eq!(
+        default_path(),
+        crate::config::data_dir().join("torrus").join("audit.db")
+    );
     unsafe { std::env::set_var("TORRUS_AUDIT_DB", &path) };
     assert_eq!(default_path(), path);
     let _audit = AuditStore::open(None).unwrap();

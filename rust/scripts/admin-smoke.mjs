@@ -37,17 +37,17 @@ const connect = () =>
 
 let cookieHeader = ''
 
-const request = async (path, options = {}) => {
+const request = async (path, options = {}, customHeaders = headers) => {
   const response = await fetch(url + path, {
     ...options,
     headers: {
-      ...headers,
-      ...(cookieHeader ? { cookie: cookieHeader } : {}),
+      ...customHeaders,
+      ...(cookieHeader && customHeaders === headers ? { cookie: cookieHeader } : {}),
       ...(options.headers ?? {}),
     },
   })
   const setCookie = response.headers.get('set-cookie')
-  if (setCookie) {
+  if (setCookie && customHeaders === headers) {
     const pair = setCookie.split(';', 1)[0]
     if (pair.startsWith('torrus_admin_csrf=')) {
       cookieHeader = pair
@@ -117,6 +117,117 @@ const main = async () => {
   if (!subscribed?.ok) {
     throw new Error(`admin subscribe failed: ${JSON.stringify(subscribed)}`)
   }
+  const resubscribed = await new Promise((resolve, reject) => {
+    const timer = setTimeout(
+      () => reject(new Error('second admin:subscribe ack timed out')),
+      8000,
+    )
+    socket.emit('admin:subscribe', ack => {
+      clearTimeout(timer)
+      resolve(ack)
+    })
+  })
+  if (!resubscribed?.ok) {
+    throw new Error(`second admin subscribe failed: ${JSON.stringify(resubscribed)}`)
+  }
+
+  const sftpTab = 'admin-sftp'
+  const sftpOpened = waitFor(socket, 'sftp:open:result', p => p.tab_id === sftpTab)
+  socket.emit('sftp:open', {
+    session_id: 'admin-smoke-session',
+    tab_id: sftpTab,
+    source_tab_id: tabId,
+  })
+  const sftpResult = await sftpOpened
+  if (!sftpResult?.ok) {
+    throw new Error(`alice sftp open failed: ${JSON.stringify(sftpResult)}`)
+  }
+  const dir = (sftpResult.path ?? '.').replace(/\/$/, '')
+  const uploadInit = await request(
+    `/_upload/init?session_id=admin-smoke-session&tab_id=${sftpTab}`,
+    {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ filename: 'owner-check.bin', size: 8, dir }),
+    },
+  )
+  const defaultOffsetPut = await fetch(
+    `${url}/_upload/${uploadInit.upload_id}?session_id=admin-smoke-session&tab_id=${sftpTab}`,
+    { method: 'PUT', headers, body: Buffer.from('abcd') },
+  )
+  if (!defaultOffsetPut.ok) {
+    throw new Error(`default offset put failed: ${defaultOffsetPut.status}`)
+  }
+
+  const intruder = io(url, {
+    transports: ['websocket'],
+    reconnection: false,
+    timeout: 8000,
+    extraHeaders: { 'X-Forwarded-User': 'bob' },
+  })
+  await new Promise((resolve, reject) => {
+    intruder.once('connect', resolve)
+    intruder.once('connect_error', reject)
+  })
+  const deadRestore = waitFor(intruder, 'session:restored', p => p.tab_id === tabId && p.status === 'dead')
+  intruder.emit('session:register', { session_id: 'admin-smoke-session', tab_id: tabId })
+  await deadRestore
+  intruder.emit('ssh:input', { session_id: 'admin-smoke-session', tab_id: tabId, data: 'ls\r' })
+  intruder.emit('ssh:interrupt', { session_id: 'admin-smoke-session', tab_id: tabId })
+  intruder.emit('terminal:resize', { session_id: 'admin-smoke-session', tab_id: tabId, cols: 90, rows: 30 })
+  intruder.emit('ssh:disconnect', { session_id: 'admin-smoke-session', tab_id: tabId })
+  const cloneErr = waitFor(intruder, 'ssh:error', p => p.tab_id === 'bob-clone')
+  intruder.emit('ssh:clone', { session_id: 'admin-smoke-session', source_tab_id: tabId, new_tab_id: 'bob-clone' })
+  if ((await cloneErr).code !== 'session_owner_mismatch') {
+    throw new Error('intruder ssh:clone should fail with session_owner_mismatch')
+  }
+  const intruderOpen = waitFor(intruder, 'sftp:open:result', p => p.tab_id === 'bob-sftp')
+  intruder.emit('sftp:open', { session_id: 'admin-smoke-session', tab_id: 'bob-sftp', source_tab_id: tabId })
+  if ((await intruderOpen).code !== 'PERMISSION_DENIED') {
+    throw new Error('intruder sftp:open should fail with PERMISSION_DENIED')
+  }
+  const intruderList = waitFor(intruder, 'sftp:error', p => p.tab_id === sftpTab && p.code === 'PERMISSION_DENIED')
+  intruder.emit('sftp:list', { session_id: 'admin-smoke-session', tab_id: sftpTab, path: dir })
+  await intruderList
+  const intruderMkdirs = waitFor(intruder, 'sftp:error', p => p.tab_id === sftpTab && p.code === 'PERMISSION_DENIED')
+  intruder.emit('sftp:mkdirs', { session_id: 'admin-smoke-session', tab_id: sftpTab, request_id: 'bobmkdir', paths: [dir + '/x'] })
+  await intruderMkdirs
+  const intruderClose = waitFor(intruder, 'sftp:close:result', p => p.tab_id === sftpTab)
+  intruder.emit('sftp:close', { session_id: 'admin-smoke-session', tab_id: sftpTab })
+  await intruderClose
+  intruder.disconnect()
+
+  const bobHeaders = { 'X-Forwarded-User': 'bob' }
+  const bobInit = await fetch(`${url}/_upload/init?session_id=admin-smoke-session&tab_id=${sftpTab}`, {
+    method: 'POST',
+    headers: { ...bobHeaders, 'content-type': 'application/json' },
+    body: JSON.stringify({ filename: 'evil.bin', size: 1, dir }),
+  })
+  if (bobInit.status !== 403) throw new Error(`expected 403 bob upload init, got ${bobInit.status}`)
+  const bobStatus = await fetch(`${url}/_upload/${uploadInit.upload_id}?session_id=admin-smoke-session&tab_id=${sftpTab}`, {
+    headers: bobHeaders,
+  })
+  if (bobStatus.status !== 404) throw new Error(`expected 404 bob upload status, got ${bobStatus.status}`)
+  const bobCancel = await fetch(`${url}/_upload/${uploadInit.upload_id}?session_id=admin-smoke-session&tab_id=${sftpTab}`, {
+    method: 'DELETE',
+    headers: bobHeaders,
+  })
+  if (bobCancel.status !== 403) throw new Error(`expected 403 bob upload cancel, got ${bobCancel.status}`)
+  const bobDownload = await fetch(`${url}/sftp/download?session_id=admin-smoke-session&tab_id=${sftpTab}&path=${encodeURIComponent(dir + '/hello.txt')}`, {
+    headers: bobHeaders,
+  })
+  if (bobDownload.status !== 403) throw new Error(`expected 403 bob sftp download, got ${bobDownload.status}`)
+  const bobBulk = await fetch(`${url}/sftp/bulk-download`, {
+    method: 'POST',
+    headers: { ...bobHeaders, 'content-type': 'application/json' },
+    body: JSON.stringify({ session_id: 'admin-smoke-session', tab_id: sftpTab, paths: [dir + '/sub'] }),
+  })
+  if (bobBulk.status !== 403) throw new Error(`expected 403 bob sftp bulk download, got ${bobBulk.status}`)
+
+  await request(`/_upload/${uploadInit.upload_id}?session_id=admin-smoke-session&tab_id=${sftpTab}`, { method: 'DELETE' })
+  const aliceCloseSftp = waitFor(socket, 'sftp:close:result', p => p.tab_id === sftpTab)
+  socket.emit('sftp:close', { session_id: 'admin-smoke-session', tab_id: sftpTab })
+  await aliceCloseSftp
 
   const csrf = await request('/api/admin/csrf')
   const sessions = await request('/api/admin/sessions')
@@ -177,8 +288,20 @@ const main = async () => {
   }
   await limited
 
-  socket.emit('admin:unsubscribe', ack => {
-    if (!ack?.ok) throw new Error('admin:unsubscribe failed')
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('admin:unsubscribe ack timed out')), 8000)
+    socket.emit('admin:unsubscribe', ack => {
+      clearTimeout(timer)
+      if (!ack?.ok) reject(new Error('admin:unsubscribe failed'))
+      else resolve(ack)
+    })
+  })
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('third admin:subscribe ack timed out')), 8000)
+    socket.emit('admin:subscribe', ack => {
+      clearTimeout(timer)
+      resolve(ack)
+    })
   })
   socket.disconnect()
   await request(`/api/admin/sessions/${afterSession.session_instance_id}/kick`, {

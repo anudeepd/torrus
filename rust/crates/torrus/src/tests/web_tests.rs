@@ -2221,3 +2221,216 @@ async fn admin_event_forwarding_stops_on_drop_and_emit_failure() {
     tx.send(json!({"kind": "b"})).unwrap();
     super::forward_admin_events(rx, |_| false).await;
 }
+
+#[tokio::test]
+async fn router_serves_healthz() {
+    let (state, _dir) = test_state();
+    let (io_layer, _io) = socketioxide::SocketIo::new_layer();
+    let app = super::router(state, io_layer);
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/healthz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[cfg(feature = "ldap")]
+#[test]
+fn cookie_value_and_url_authority_cover_edge_cases() {
+    let mut headers = HeaderMap::new();
+    assert_eq!(super::cookie_value(&headers, "a"), None);
+    headers.insert(
+        header::COOKIE,
+        HeaderValue::from_static("malformed; other=1; target=val"),
+    );
+    assert_eq!(super::cookie_value(&headers, "target"), Some("val"));
+    assert_eq!(super::cookie_value(&headers, "missing"), None);
+    assert_eq!(
+        super::url_authority("http://example.com/admin"),
+        Some("example.com")
+    );
+}
+
+#[cfg(feature = "ldap")]
+#[tokio::test]
+async fn upload_init_rejects_revoked_actor_extension() {
+    let (state, dir) = test_state();
+    let path = dir.path().join("ldapgate.yaml");
+    let yaml = "ldap:\n  url: ldaps://ldap.example.com:636\n  bind_dn: cn=svc,dc=example,dc=com\n  bind_password: secret\n  base_dn: dc=example,dc=com\n  user_filter: \"(uid={username})\"\n  allowed_users: [alice, bob]\nproxy:\n  secret_key: \"p8Kq2vN7xR4mT9wY6cJ3hF5sD1aL0zB8\"\n";
+    std::fs::write(&path, yaml).unwrap();
+    let ldap = ldapgate::Config::from_path(&path).unwrap();
+    let auth = ldapgate::AuthState::from_config(ldap).unwrap();
+    let config = crate::config::Config {
+        ldap_config: Some(path),
+        ..(*state.config).clone()
+    };
+    let admin = crate::admin::AdminState::new(&config, Some(auth));
+    admin.policy_mutate("bob", false, None).unwrap();
+    let mut request = Request::builder().body(Body::from("{}")).unwrap();
+    request.extensions_mut().insert(admin);
+    request.extensions_mut().insert(ldapgate::AuthUser {
+        username: "bob".to_string(),
+        display_name: None,
+        groups: Vec::new(),
+        method: ldapgate::AuthMethod::Session,
+    });
+    let response = super::upload_init(State(state), Query(HashMap::new()), request).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+#[cfg(feature = "ldap")]
+#[tokio::test]
+async fn socketio_revoked_actor_lifecycle_is_enforced() {
+    let (state, dir) = test_state();
+    let path = dir.path().join("ldapgate.yaml");
+    let yaml = "ldap:\n  url: ldaps://ldap.example.com:636\n  bind_dn: cn=svc,dc=example,dc=com\n  bind_password: secret\n  base_dn: dc=example,dc=com\n  user_filter: \"(uid={username})\"\n  allowed_users: [alice, bob, charlie]\nproxy:\n  secret_key: \"p8Kq2vN7xR4mT9wY6cJ3hF5sD1aL0zB8\"\n";
+    std::fs::write(&path, yaml).unwrap();
+    let ldap = ldapgate::Config::from_path(&path).unwrap();
+    let auth = ldapgate::AuthState::from_config(ldap).unwrap();
+    let config = crate::config::Config {
+        ldap_config: Some(path),
+        admin_users: vec!["alice".to_string()],
+        ..(*state.config).clone()
+    };
+    let admin = crate::admin::AdminState::new(&config, Some(auth));
+    let (io_layer, io) = socketioxide::SocketIo::builder()
+        .ping_interval(Duration::from_secs(25))
+        .ping_timeout(Duration::from_secs(60))
+        .build_layer();
+    io.ns("/", {
+        let state = state.clone();
+        async move |socket: socketioxide::extract::SocketRef| {
+            super::on_connect(socket, state.clone());
+        }
+    });
+    let test_admin = admin.clone();
+    let app = super::router(state.clone(), io_layer).layer(axum::middleware::from_fn(
+        move |mut request: Request, next: axum::middleware::Next| {
+            let admin = test_admin.clone();
+            async move {
+                request.extensions_mut().insert(admin);
+                if let Some(username) = request
+                    .headers()
+                    .get("x-test-user")
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_string)
+                {
+                    request.extensions_mut().insert(ldapgate::AuthUser {
+                        username,
+                        display_name: None,
+                        groups: Vec::new(),
+                        method: ldapgate::AuthMethod::Session,
+                    });
+                }
+                next.run(request).await
+            }
+        },
+    ));
+
+    let connect_user = |user: &str| {
+        let app = app.clone();
+        let user = user.to_string();
+        async move {
+            let open = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/socket.io/?EIO=4&transport=polling")
+                        .header("x-test-user", &user)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(open.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(open.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let text = std::str::from_utf8(&bytes).unwrap();
+            let hand: Value = serde_json::from_str(&text[1..]).unwrap();
+            let sid = hand["sid"].as_str().unwrap().to_string();
+            let post = app
+                .oneshot(
+                    Request::builder()
+                        .method(axum::http::Method::POST)
+                        .uri(format!("/socket.io/?EIO=4&transport=polling&sid={sid}"))
+                        .header("x-test-user", &user)
+                        .body(Body::from("40"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(post.status(), StatusCode::OK);
+            tokio::task::yield_now().await;
+            sid
+        }
+    };
+
+    let _alice_sid = connect_user("alice").await;
+    let _bob_sid = connect_user("bob").await;
+    let alice_socket = state
+        .sockets
+        .iter()
+        .find(|entry| entry.value().0 == "alice")
+        .unwrap()
+        .value()
+        .1
+        .clone();
+    let (tx, rx) = tokio::sync::broadcast::channel(2);
+    drop(tx);
+    super::forward_admin_events_to_socket(alice_socket, rx).await;
+
+    let mut headers = HeaderMap::new();
+    let (token, _) = admin.csrf_issue("alice");
+    headers.insert("x-torrus-csrf", HeaderValue::from_str(&token).unwrap());
+    headers.insert(
+        header::COOKIE,
+        HeaderValue::from_str(&format!("torrus_admin_csrf={token}")).unwrap(),
+    );
+    let alice_user = ldapgate::AuthUser {
+        username: "alice".to_string(),
+        display_name: None,
+        groups: Vec::new(),
+        method: ldapgate::AuthMethod::Session,
+    };
+    let disabled = super::admin_disable_user(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Some(Extension(alice_user)),
+        headers,
+        Path("bob".to_string()),
+        Json(json!({})),
+    )
+    .await;
+    assert_eq!(disabled.status(), StatusCode::OK);
+    let _revoked_bob = connect_user("bob").await;
+
+    let charlie_sid = connect_user("charlie").await;
+    admin.policy_mutate("charlie", false, None).unwrap();
+    for packet in [
+        r#"42["ssh:connect",{"session_id":"revoked-s","tab_id":"revoked-t","host":"example.test","username":"u","password":"p"}]"#,
+        r#"42["ssh:input",{"session_id":"revoked-s","tab_id":"revoked-t","data":"x"}]"#,
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(axum::http::Method::POST)
+                    .uri(format!(
+                        "/socket.io/?EIO=4&transport=polling&sid={charlie_sid}"
+                    ))
+                    .header("x-test-user", "charlie")
+                    .body(Body::from(packet))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        tokio::task::yield_now().await;
+    }
+}

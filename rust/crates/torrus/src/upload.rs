@@ -384,13 +384,7 @@ impl UploadStore {
                     "Upload session is closing.",
                 );
             }
-            let Some(file) = guard.as_mut() else {
-                return error(
-                    StatusCode::CONFLICT,
-                    "upload_closing",
-                    "Upload session is closing.",
-                );
-            };
+            let file = guard.as_mut().expect("active upload file");
             // Seeking to an absolute position is local and cannot fail.
             let _ = file.seek(std::io::SeekFrom::Start(offset + written)).await;
             let write = async {
@@ -404,13 +398,6 @@ impl UploadStore {
             written += chunk.len() as u64;
         }
 
-        if session.closing.load(Ordering::Acquire) {
-            return error(
-                StatusCode::CONFLICT,
-                "upload_closing",
-                "Upload session is closing.",
-            );
-        }
         let mut ranges = session.ranges.lock().await;
         ranges.add(offset, offset + written);
         let total = ranges.total();
@@ -461,16 +448,7 @@ impl UploadStore {
                 None,
             );
         }
-        let Some(mut file) = guard.take() else {
-            return (
-                error(
-                    StatusCode::CONFLICT,
-                    "upload_closing",
-                    "Upload session is closing.",
-                ),
-                None,
-            );
-        };
+        let mut file = guard.take().expect("active upload file");
         let ranges = session.ranges.lock().await.clone();
         if !ranges.covers(session.size) {
             *guard = Some(file);

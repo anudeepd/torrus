@@ -1272,24 +1272,10 @@ async fn sftp_download(
             "Request parameters are invalid.",
         );
     }
-    let Some(tab) = state.sftp.get_checked(&tab_id, &session_id) else {
-        return api_error(
-            StatusCode::FORBIDDEN,
-            "session_owner_mismatch",
-            "Session is not available.",
-        );
+    let tab = match require_sftp_tab_owner(&state, &tab_id, &session_id, actor.as_str()) {
+        Ok(tab) => tab,
+        Err(response) => return response,
     };
-    if let Some(owner) = state
-        .sessions
-        .owner(&SessionKey::new(&tab.session_id, &tab.source_tab_id))
-        && !owner_matches(&owner, actor.as_str())
-    {
-        return api_error(
-            StatusCode::FORBIDDEN,
-            "session_owner_mismatch",
-            "Session is not available.",
-        );
-    }
     let (file, size, name) = match state.sftp.stream_download(&tab_id, &path).await {
         Ok(value) => value,
         Err(err) => return sftp_http_error(err),
@@ -1325,6 +1311,33 @@ struct BulkRequest {
     paths: Vec<String>,
 }
 
+fn require_sftp_tab_owner(
+    state: &AppState,
+    tab_id: &str,
+    session_id: &str,
+    actor: &str,
+) -> Result<Arc<SftpTab>, Response> {
+    let Some(tab) = state.sftp.get_checked(tab_id, session_id) else {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "session_owner_mismatch",
+            "Session is not available.",
+        ));
+    };
+    if let Some(owner) = state
+        .sessions
+        .owner(&SessionKey::new(&tab.session_id, &tab.source_tab_id))
+        && !owner_matches(&owner, actor)
+    {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "session_owner_mismatch",
+            "Session is not available.",
+        ));
+    }
+    Ok(tab)
+}
+
 async fn sftp_bulk_download(
     State(state): State<AppState>,
     actor: RequestActor,
@@ -1340,23 +1353,10 @@ async fn sftp_bulk_download(
             "Request parameters are invalid.",
         );
     }
-    let Some(tab) = state.sftp.get_checked(&body.tab_id, &body.session_id) else {
-        return api_error(
-            StatusCode::FORBIDDEN,
-            "session_owner_mismatch",
-            "Session is not available.",
-        );
-    };
-    if let Some(owner) = state
-        .sessions
-        .owner(&SessionKey::new(&tab.session_id, &tab.source_tab_id))
-        && !owner_matches(&owner, actor.as_str())
+    if let Err(response) =
+        require_sftp_tab_owner(&state, &body.tab_id, &body.session_id, actor.as_str())
     {
-        return api_error(
-            StatusCode::FORBIDDEN,
-            "session_owner_mismatch",
-            "Session is not available.",
-        );
+        return response;
     }
     let (tab, items) = match state.sftp.prepare_bulk(&body.tab_id, &body.paths).await {
         Ok(value) => value,
@@ -2029,14 +2029,9 @@ pub fn on_connect(socket: SocketRef, state: AppState) {
     socket.on("ssh:input", {
         let state = state.clone();
         async move |socket: SocketRef, Data::<Value>(data)| {
-            let session_id = as_str(data.get("session_id"), "");
-            let tab_id = as_str(data.get("tab_id"), "");
-            let Some(key) = parse_key(session_id, tab_id) else {
+            let Some(key) = owned_session_key(&state, &socket, &data) else {
                 return;
             };
-            if !socket_owns_session(&state, &socket, &key) {
-                return;
-            }
             let bytes = match data.get("data") {
                 Some(Value::String(value)) => Bytes::from(value.clone()),
                 Some(Value::Array(values)) => {
@@ -2062,11 +2057,7 @@ pub fn on_connect(socket: SocketRef, state: AppState) {
     socket.on("ssh:interrupt", {
         let state = state.clone();
         async move |socket: SocketRef, Data::<Value>(data)| {
-            let session_id = as_str(data.get("session_id"), "");
-            let tab_id = as_str(data.get("tab_id"), "");
-            if let Some(key) = parse_key(session_id, tab_id)
-                && socket_owns_session(&state, &socket, &key)
-            {
+            if let Some(key) = owned_session_key(&state, &socket, &data) {
                 state.sessions.interrupt(&key).await;
             }
         }
@@ -2075,14 +2066,9 @@ pub fn on_connect(socket: SocketRef, state: AppState) {
     socket.on("terminal:resize", {
         let state = state.clone();
         async move |socket: SocketRef, Data::<Value>(data)| {
-            let session_id = as_str(data.get("session_id"), "");
-            let tab_id = as_str(data.get("tab_id"), "");
-            let Some(key) = parse_key(session_id, tab_id) else {
+            let Some(key) = owned_session_key(&state, &socket, &data) else {
                 return;
             };
-            if !socket_owns_session(&state, &socket, &key) {
-                return;
-            }
             let cols = as_u64(data.get("cols"), 80).min(1000) as u32;
             let rows = as_u64(data.get("rows"), 24).min(1000) as u32;
             state.sessions.resize(&key, cols, rows).await;
@@ -2092,11 +2078,7 @@ pub fn on_connect(socket: SocketRef, state: AppState) {
     socket.on("ssh:disconnect", {
         let state = state.clone();
         async move |socket: SocketRef, Data::<Value>(data)| {
-            let session_id = as_str(data.get("session_id"), "");
-            let tab_id = as_str(data.get("tab_id"), "");
-            if let Some(key) = parse_key(session_id, tab_id)
-                && socket_owns_session(&state, &socket, &key)
-            {
+            if let Some(key) = owned_session_key(&state, &socket, &data) {
                 state.sessions.close_session(&key, "Disconnected.").await;
             }
         }
@@ -2165,14 +2147,14 @@ pub fn on_connect(socket: SocketRef, state: AppState) {
                 );
                 return;
             }
-            let Ok(actor) = socket_actor(&socket) else {
+            let source_key = SessionKey::new(session_id, source_tab_id);
+            if !socket_owns_session(&state, &socket, &source_key) {
                 let _ = socket.emit(
                     "sftp:open:result",
-                    &json!({"tab_id": tab_id, "ok": false, "code": "account_disabled"}),
+                    &json!({"tab_id": tab_id, "ok": false, "code": "PERMISSION_DENIED"}),
                 );
                 return;
-            };
-            let source_key = SessionKey::new(session_id, source_tab_id);
+            }
             let Some(session) = state.sessions.get(&source_key) else {
                 let _ = socket.emit(
                     "sftp:open:result",
@@ -2180,13 +2162,6 @@ pub fn on_connect(socket: SocketRef, state: AppState) {
                 );
                 return;
             };
-            if !owner_matches(&session.owner, &actor) {
-                let _ = socket.emit(
-                    "sftp:open:result",
-                    &json!({"tab_id": tab_id, "ok": false, "code": "PERMISSION_DENIED"}),
-                );
-                return;
-            }
             if let Err(err) = state.sftp.open(&session, tab_id, source_tab_id).await {
                 let _ = socket.emit(
                     "sftp:open:result",
@@ -2428,38 +2403,13 @@ pub fn on_connect(socket: SocketRef, state: AppState) {
     socket.on("sftp:mkdirs", {
         let state = state.clone();
         async move |socket: SocketRef, Data::<Value>(data)| {
-            let session_id = as_str(data.get("session_id"), "");
-            let tab_id = as_str(data.get("tab_id"), "");
             let request_id = as_str(data.get("request_id"), "");
-            if !valid_id(session_id) || !valid_id(tab_id) || !valid_id(request_id) {
+            if !valid_id(request_id) {
                 return;
             }
-            let Ok(actor) = socket_actor(&socket) else {
-                emit_sftp_error(
-                    &socket,
-                    tab_id,
-                    &SftpError::new("PERMISSION_DENIED", "Account has been disabled."),
-                    Some("mkdir"),
-                );
+            let Some((_, tab_id, _tab)) = require_tab(&state, &socket, &data, Some("mkdir")) else {
                 return;
             };
-            let Some(_tab) = state.sftp.get_checked(tab_id, session_id) else {
-                emit_sftp_error(&socket, tab_id, &SftpError::connection_closed(), Some("mkdir"));
-                return;
-            };
-            if state
-                .sessions
-                .owner(&SessionKey::new(&_tab.session_id, &_tab.source_tab_id))
-                .is_some_and(|owner| !owner_matches(&owner, &actor))
-            {
-                emit_sftp_error(
-                    &socket,
-                    tab_id,
-                    &SftpError::new("PERMISSION_DENIED", "Not session owner."),
-                    Some("mkdir"),
-                );
-                return;
-            }
             let paths: Vec<String> = match data.get("paths") {
                 Some(Value::Array(values)) if !values.is_empty() => values
                     .iter()
@@ -2482,7 +2432,7 @@ pub fn on_connect(socket: SocketRef, state: AppState) {
                 );
                 return;
             }
-            match state.sftp.mkdirs(tab_id, &paths).await {
+            match state.sftp.mkdirs(&tab_id, &paths).await {
                 Ok(created) => {
                     #[cfg(feature = "ldap")]
                     for path in &created {
@@ -2616,12 +2566,12 @@ pub fn on_connect(socket: SocketRef, state: AppState) {
             let tab_id = as_str(data.get("tab_id"), "");
             if valid_id(session_id)
                 && valid_id(tab_id)
-                && let Ok(actor) = socket_actor(&socket)
                 && let Some(tab) = state.sftp.get_checked(tab_id, session_id)
-                && state
-                    .sessions
-                    .owner(&SessionKey::new(&tab.session_id, &tab.source_tab_id))
-                    .is_none_or(|owner| owner_matches(&owner, &actor))
+                && socket_owns_session(
+                    &state,
+                    &socket,
+                    &SessionKey::new(&tab.session_id, &tab.source_tab_id),
+                )
             {
                 state.sftp.close_tab(tab_id).await;
             }
@@ -2679,6 +2629,13 @@ pub fn on_connect(socket: SocketRef, state: AppState) {
     });
 }
 
+fn owned_session_key(state: &AppState, socket: &SocketRef, data: &Value) -> Option<SessionKey> {
+    let session_id = as_str(data.get("session_id"), "");
+    let tab_id = as_str(data.get("tab_id"), "");
+    let key = parse_key(session_id, tab_id)?;
+    socket_owns_session(state, socket, &key).then_some(key)
+}
+
 fn require_tab(
     state: &AppState,
     socket: &SocketRef,
@@ -2690,25 +2647,12 @@ fn require_tab(
     if !valid_id(session_id) || !valid_id(tab_id) {
         return None;
     }
-    let Ok(actor) = socket_actor(socket) else {
-        emit_sftp_error(
-            socket,
-            tab_id,
-            &SftpError::new("PERMISSION_DENIED", "Account has been disabled."),
-            operation,
-        );
-        return None;
-    };
     let Some(tab) = state.sftp.get_checked(tab_id, session_id) else {
         emit_sftp_error(socket, tab_id, &SftpError::connection_closed(), operation);
         return None;
     };
     let source_key = SessionKey::new(&tab.session_id, &tab.source_tab_id);
-    if state
-        .sessions
-        .owner(&source_key)
-        .is_some_and(|owner| !owner_matches(&owner, &actor))
-    {
+    if !socket_owns_session(state, socket, &source_key) {
         emit_sftp_error(
             socket,
             tab_id,
