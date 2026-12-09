@@ -45,6 +45,10 @@ json_field() {
   node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(String(JSON.parse(s)[process.argv[1]])))' "$1"
 }
 
+port_open() {
+  node -e 'const s=require("net").connect(Number(process.argv[1]),"127.0.0.1");s.on("connect",()=>{s.destroy();process.exit(0)});s.on("error",()=>process.exit(1));s.setTimeout(500,()=>{s.destroy();process.exit(1)})' "$1"
+}
+
 start_torrus() {
   TORRUS_SSH_KNOWN_HOSTS="$WORK/known_hosts" \
   TORRUS_AUDIT_DB="$WORK/audit.db" \
@@ -108,7 +112,7 @@ start_mock() {
   MOCK_PID=$!
   disown "$MOCK_PID" 2>/dev/null || true
   for _ in $(seq 1 50); do
-    if nc -z 127.0.0.1 "$port" >/dev/null 2>&1; then
+    if port_open "$port"; then
       return 0
     fi
     sleep 0.1
@@ -147,7 +151,7 @@ start_mock_env() {
   MOCK_PID=$!
   disown "$MOCK_PID" 2>/dev/null || true
   for _ in $(seq 1 50); do
-    if nc -z 127.0.0.1 "$port" >/dev/null 2>&1; then
+    if port_open "$port"; then
       return 0
     fi
     sleep 0.1
@@ -165,7 +169,7 @@ stop_mock() {
   fi
   if [[ -n "$port" ]]; then
     for _ in $(seq 1 30); do
-      nc -z 127.0.0.1 "$port" >/dev/null 2>&1 || return 0
+      port_open "$port" || return 0
       sleep 0.1
     done
     echo "mock ssh still listening on $port" >&2
@@ -176,15 +180,15 @@ stop_mock() {
 prepare_root() {
   local root="$WORK/root"
   rm -rf "$root"
-  mkdir -p "$root/sub" "$root/etc" "$root/empty"
+  mkdir -p "$root/sub/inner" "$root/etc" "$root/empty"
   printf 'hello sftp\n' >"$root/hello.txt"
   printf 'nested\n' >"$root/sub/nested.txt"
   printf 'tester:x:501:20::/home/tester:/bin/sh\nother:x:502:20::/home/other:/bin/sh\n' >"$root/etc/passwd"
   printf 'staff:x:20:\nother:x:21:\n' >"$root/etc/group"
   ln -s hello.txt "$root/link.txt"
   ln -s sub "$root/linkdir"
-  ln -s .. "$root/sub/cycle"
-  ln -s ../hello.txt "$root/sub/link_hello"
+  ln -s .. "$root/sub/inner/cycle"
+  ln -s nested.txt "$root/sub/link_nested"
   ln -s missing-target "$root/sub/dangling"
   printf 'stale' >"$root/.stale.upload-part-test"
   touch -t 202001010000 "$root/.stale.upload-part-test"
@@ -668,7 +672,7 @@ start_mock_env "$SSH_PORT_A" "$ROOT" TORRUS_MOCK_AUTH_DELAY_MS=1000
 node "$RUST_DIR/scripts/drop-proxy.mjs" "$PROXY_PORT" "$SSH_PORT_A" 300 >"$WORK/drop-proxy.log" 2>&1 &
 PROXY_PID=$!
 for _ in $(seq 1 50); do
-  nc -z 127.0.0.1 "$PROXY_PORT" >/dev/null 2>&1 && break
+  port_open "$PROXY_PORT" && break
   sleep 0.1
 done
 start_alt_torrus "$AUTH_DROP_PORT" TORRUS_SSH_AGENT=0 TORRUS_SSH_IDENTITY=
@@ -683,7 +687,7 @@ start_mock_env "$SSH_PORT_A" "$ROOT" TORRUS_MOCK_AUTH_DELAY_MS=1000
 node "$RUST_DIR/scripts/drop-proxy.mjs" "$PROXY_PORT" "$SSH_PORT_A" 300 >"$WORK/drop-proxy.log" 2>&1 &
 PROXY_PID=$!
 for _ in $(seq 1 50); do
-  nc -z 127.0.0.1 "$PROXY_PORT" >/dev/null 2>&1 && break
+  port_open "$PROXY_PORT" && break
   sleep 0.1
 done
 start_alt_torrus "$IDENTITY_DROP_PORT" TORRUS_SSH_AGENT=0 TORRUS_SSH_IDENTITY="$WORK/id_ed25519"
@@ -698,7 +702,7 @@ start_mock_env "$SSH_PORT_A" "$ROOT" TORRUS_MOCK_AUTH_DELAY_MS=1000
 node "$RUST_DIR/scripts/drop-proxy.mjs" "$PROXY_PORT" "$SSH_PORT_A" 300 >"$WORK/drop-proxy.log" 2>&1 &
 PROXY_PID=$!
 for _ in $(seq 1 50); do
-  nc -z 127.0.0.1 "$PROXY_PORT" >/dev/null 2>&1 && break
+  port_open "$PROXY_PORT" && break
   sleep 0.1
 done
 start_alt_torrus "$CERT_DROP_PORT" TORRUS_SSH_AGENT=0 TORRUS_SSH_IDENTITY="$WORK/agent_cert_key"
@@ -715,7 +719,7 @@ start_mock_env "$SSH_PORT_A" "$ROOT" TORRUS_MOCK_AUTH_DELAY_MS=1000
 node "$RUST_DIR/scripts/drop-proxy.mjs" "$PROXY_PORT" "$SSH_PORT_A" 300 >"$WORK/drop-proxy.log" 2>&1 &
 PROXY_PID=$!
 for _ in $(seq 1 50); do
-  nc -z 127.0.0.1 "$PROXY_PORT" >/dev/null 2>&1 && break
+  port_open "$PROXY_PORT" && break
   sleep 0.1
 done
 SSH_AUTH_SOCK="$WORK/drop-agent.sock" \
@@ -736,7 +740,7 @@ start_mock "$SSH_PORT_A" "$ROOT"
 node "$RUST_DIR/scripts/kex-drop-proxy.mjs" "$KEX_PROXY_PORT" "$SSH_PORT_A" >"$WORK/kex-proxy.log" 2>&1 &
 KEX_PROXY_PID=$!
 for _ in $(seq 1 50); do
-  nc -z 127.0.0.1 "$KEX_PROXY_PORT" >/dev/null 2>&1 && break
+  port_open "$KEX_PROXY_PORT" && break
   sleep 0.1
 done
 start_alt_torrus "$KEX_DROP_PORT" TORRUS_SSH_AGENT=0 TORRUS_SSH_IDENTITY="$WORK/id_ed25519"

@@ -20,11 +20,13 @@ frontend-dev:
 
 test:
 	cd rust && cargo test --all-targets
+	cd rust && cargo test --all-targets --features ldap
 	cd frontend && npm test
 
 lint:
 	cd rust && cargo fmt --all --check
 	cd rust && cargo clippy --all-targets -- -D warnings
+	cd rust && cargo clippy --all-targets --features ldap -- -D warnings
 	cd frontend && npm run lint
 
 # Prove the committed bundle matches frontend/src.
@@ -56,4 +58,4 @@ install-smoke: wheel
 
 clean:
 	cd rust && cargo clean
-	rm -rf dist dist-ldap
+	rm -rf dist dist-ldap *.profraw rust/*.profraw coverage $(WHEEL_VENV)

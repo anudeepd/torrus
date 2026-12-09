@@ -25,7 +25,11 @@ jobs:
           components: llvm-tools-preview
       - uses: taiki-e/install-action@cargo-llvm-cov
 
-      - uses: actions/setup-node@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+
+      - uses: actions/setup-node@v6
         with:
           node-version: "22"
           cache: npm
@@ -33,11 +37,6 @@ jobs:
 
       - name: Install frontend dependencies
         run: npm ci --prefix frontend
-
-      - name: Install e2e dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y netcat-openbsd
 
       - name: Run Rust tests and e2e with line and branch coverage
         working-directory: rust
@@ -96,3 +95,9 @@ jobs:
         uses: SonarSource/sonarqube-quality-gate-action@v1
         with:
           pollingTimeoutSec: 600
+
+      - name: Require 100% coverage and zero duplication
+        run: node scripts/check-sonar-quality.mjs
+        env:
+          SONAR_PROJECT_KEY: ${{ steps.sonar-auth.outputs.project-key }}
+          SONAR_PULL_REQUEST: ${{ github.event.pull_request.number }}
