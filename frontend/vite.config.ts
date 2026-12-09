@@ -12,6 +12,11 @@ export default defineConfig({
   resolve: {
     alias: {
       '@': path.resolve(__dirname, './src'),
+      // 0.10.0 publishes only the ESM file but its `main` points at a missing .js.
+      '@xterm/addon-ligatures': path.resolve(
+        __dirname,
+        './node_modules/@xterm/addon-ligatures/lib/addon-ligatures.mjs',
+      ),
     },
   },
   server: {
@@ -31,7 +36,7 @@ export default defineConfig({
     },
   },
   build: {
-    outDir: '../src/torrus/static',
+    outDir: '../rust/static',
     emptyOutDir: true,
     // Keep small assets inline, but never the woff2 faces: inlined they made the
     // render-blocking stylesheet 415 KB (90% base64) and uncacheable per face.

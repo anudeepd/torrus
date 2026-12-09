@@ -1,21 +1,3 @@
-# Python
-__pycache__/
-*.py[cod]
-.coverage
-*.egg-info/
-dist/
-build/
-*.egg
-.eggs/
-
-# Virtual environments
-.venv/
-venv/
-env/
-
-# uv
-.python-version
-
 # IDE
 .vscode/
 .idea/
@@ -34,9 +16,18 @@ frontend/test-results/
 # to the config and reappears after every build.
 *.tsbuildinfo
 /node_modules/
-# Test coverage reports.
+
+# Rust
+rust/target/
+
+# Wheel packaging
+.venv-wheel/
+dist/
+dist-ldap/
+
+# Test coverage reports
 coverage/
-.scannerwork/
+*.profraw
 
 # Project specific
 torrus.log

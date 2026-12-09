@@ -124,7 +124,7 @@ describe('TabBar coverage', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Manage broadcast' }))
     expect(a.openBroadcastPicker).toHaveBeenCalled()
 
-    useBroadcastStore.setState({ enabled: false })
+    act(() => useBroadcastStore.setState({ enabled: false }))
     rerender(<TabBar actions={a} inSplitMode={false} />)
     expect(
       screen.getByRole('button', { name: 'Broadcast input to multiple terminals' }),
@@ -183,7 +183,7 @@ describe('TabBar coverage', () => {
     })
     fireEvent.keyDown(strip, { key: 'ArrowRight' })
     fireEvent.keyDown(strip, { key: 'F10', shiftKey: true })
-    useTerminalStore.setState({ activeTabId: 'a' })
+    act(() => useTerminalStore.setState({ activeTabId: 'a' }))
     fireEvent.keyDown(strip, { key: 'ArrowRight', altKey: true })
   })
 

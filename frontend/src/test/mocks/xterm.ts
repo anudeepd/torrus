@@ -6,6 +6,7 @@ export const mockWebLinkHandlers: Array<(event: MouseEvent, uri: string) => void
 export let mockFitDimensions: { cols: number; rows: number } | null = null
 export let mockTerminalHasTextarea = true
 export let mockTerminalConstructorError: Error | null = null
+export let mockAddonConstructorError: Error | null = null
 export let mockTerminalHasFallbackTextarea = true
 
 export function setMockFitDimensions(dimensions: { cols: number; rows: number } | null) {
@@ -18,6 +19,10 @@ export function setMockTerminalHasTextarea(value: boolean) {
 
 export function setMockTerminalConstructorError(error: Error | null) {
   mockTerminalConstructorError = error
+}
+
+export function setMockAddonConstructorError(error: Error | null) {
+  mockAddonConstructorError = error
 }
 
 export function setMockTerminalHasFallbackTextarea(value: boolean) {
@@ -104,6 +109,7 @@ export function clearMockTerminalInstances() {
   mockFitDimensions = null
   mockTerminalHasTextarea = true
   mockTerminalConstructorError = null
+  mockAddonConstructorError = null
   mockTerminalHasFallbackTextarea = true
 }
 
@@ -157,4 +163,32 @@ vi.mock('@xterm/addon-search', () => ({
 
 vi.mock('@xterm/addon-unicode11', () => ({
   Unicode11Addon: MockUnicode11Addon,
+}))
+
+vi.mock('@xterm/addon-webgl', () => ({
+  WebglAddon: class {
+    constructor() {
+      if (mockAddonConstructorError) throw mockAddonConstructorError
+    }
+    onContextLoss() {}
+    dispose() {}
+  },
+}))
+
+vi.mock('@xterm/addon-ligatures', () => ({
+  LigaturesAddon: class {
+    constructor() {
+      if (mockAddonConstructorError) throw mockAddonConstructorError
+    }
+    dispose() {}
+  },
+}))
+
+vi.mock('@xterm/addon-image', () => ({
+  ImageAddon: class {
+    constructor() {
+      if (mockAddonConstructorError) throw mockAddonConstructorError
+    }
+    dispose() {}
+  },
 }))

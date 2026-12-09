@@ -1,0 +1,176 @@
+name: CI
+
+on:
+  push:
+    paths:
+      - "rust/**"
+      - "frontend/**"
+      - ".github/workflows/ci.yml"
+  pull_request:
+    paths:
+      - "rust/**"
+      - "frontend/**"
+      - ".github/workflows/ci.yml"
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: Rust
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Lint
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --all-targets
+      - name: Test LDAP feature
+        run: cargo test --features ldap
+      - name: Lint LDAP feature
+        run: cargo clippy --all-targets --features ldap -- -D warnings
+      - name: Build release
+        run: cargo build --release -p torrus --features ldap
+
+  windows:
+    name: Windows
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Lint
+        run: cargo clippy --all-targets --features ldap -- -D warnings
+      - name: Test
+        run: cargo test --all-targets
+      - name: Test LDAP feature
+        run: cargo test --features ldap
+      - name: Build release
+        run: cargo build --release -p torrus --features ldap
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: build
+          args: --release --manifest-path rust/crates/torrus/Cargo.toml --out dist
+      - name: Smoke-test the wheel without LDAP
+        working-directory: .
+        run: node scripts/smoke-wheel.mjs dist
+      - name: Smoke-test the wheel with LDAP configured
+        working-directory: .
+        run: node scripts/smoke-wheel.mjs dist --ldap
+      - uses: actions/upload-artifact@v4
+        with:
+          name: torrus-wheel-windows
+          path: dist/*.whl
+
+  frontend:
+    name: Frontend
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install
+        run: npm ci
+      - name: Lint
+        run: npm run lint
+      - name: Test with coverage
+        run: npm run test:coverage
+      - name: Build
+        run: npm run build
+      - name: The committed bundle matches frontend/src
+        working-directory: .
+        run: |
+          if ! git diff --quiet -- rust/static || [ -n "$(git ls-files --others --exclude-standard -- rust/static)" ]; then
+            echo "::error::rust/static is stale — run 'make build' and commit the result"
+            git --no-pager diff --stat -- rust/static
+            git ls-files --others --exclude-standard -- rust/static
+            exit 1
+          fi
+
+  wheel:
+    name: Wheel
+    runs-on: ubuntu-24.04
+    needs: [rust, frontend]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: build
+          args: --release --manifest-path rust/crates/torrus/Cargo.toml --out dist
+          manylinux: auto
+      - name: Smoke-test wheel
+        run: node scripts/smoke-wheel.mjs dist
+      - name: Smoke-test LDAP wheel
+        run: node scripts/smoke-wheel.mjs dist --ldap
+      - uses: actions/upload-artifact@v4
+        with:
+          name: torrus-wheel
+          path: dist/*.whl
+
+  e2e:
+    name: End-to-end
+    runs-on: ubuntu-latest
+    needs: [rust, frontend]
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install frontend client
+        working-directory: frontend
+        run: npm ci
+      - name: Install test utilities
+        run: sudo apt-get update && sudo apt-get install -y netcat-openbsd
+      - name: Build test binaries
+        run: |
+          cargo build
+          cargo build --features ldap
+          cp target/debug/torrus target/debug/torrus-ldap
+          cargo build
+          cargo build -p torrus --example mock_ssh
+      - name: End-to-end
+        run: timeout 900 bash scripts/e2e.sh

@@ -10,6 +10,12 @@ import { AUTH_REDIRECT_EVENT } from '@/utils/authRedirect'
 
 const originalMatchMedia = window.matchMedia
 
+async function flushLazy() {
+  await act(async () => {
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
+}
+
 async function renderAppLayout({
   strict = false,
   navigateToAdmin,
@@ -179,6 +185,8 @@ async function renderAppLayout({
     transfers: sftpState.transfers,
   })
 
+  await import('@/components/terminal/TerminalPane')
+  await import('@/components/sftp/SFTPBrowser')
   const { default: AppLayout } = await import('./AppLayout')
   render(strict ? <StrictMode><AppLayout navigateToAdmin={navigateToAdmin} /></StrictMode> : <AppLayout navigateToAdmin={navigateToAdmin} />)
 
@@ -213,12 +221,14 @@ describe('AppLayout LDAP auth handling', () => {
     vi.doUnmock('./BroadcastPickerModal')
     vi.doUnmock('@/components/terminal/TerminalPane')
     vi.doUnmock('@/components/sftp/SFTPBrowser')
-    useTerminalStore.setState({ sessionId: '', tabs: [], activeTabId: null })
-    useLayoutStore.setState({ root: null, focusedTabId: null, dragTabId: null })
-    useBroadcastStore.setState({ enabled: false, excludedTabIds: [], splitOwned: false })
+    act(() => {
+      useTerminalStore.setState({ sessionId: '', tabs: [], activeTabId: null })
+      useLayoutStore.setState({ root: null, focusedTabId: null, dragTabId: null })
+      useBroadcastStore.setState({ enabled: false, excludedTabIds: [], splitOwned: false })
+    })
   })
 
-  it('redirects to LDAPGate when a socket event reports expired auth', async () => {
+  it('redirects to the LDAP login page when a socket event reports expired auth', async () => {
     const { socket, redirectToLdapLogin } = await renderAppLayout()
 
     socket._trigger('ssh:error', {
@@ -242,7 +252,7 @@ describe('AppLayout LDAP auth handling', () => {
     expect(redirectToLdapLogin).not.toHaveBeenCalled()
   })
 
-  it('redirects to LDAPGate when an SFTP event reports expired auth', async () => {
+  it('redirects to the LDAP login page when an SFTP event reports expired auth', async () => {
     const { socket, redirectToLdapLogin } = await renderAppLayout()
 
     socket._trigger('sftp:list:result', {
@@ -583,6 +593,7 @@ describe('AppLayout LDAP auth handling', () => {
     fireEvent.click(screen.getByTestId('clone-tab'))
     fireEvent.click(screen.getByTestId('open-sftp'))
     fireEvent.click(screen.getByTestId('duplicate-tab'))
+    await screen.findByTestId('sftp-browser')
 
     expect(socket.emit).toHaveBeenCalledWith(
       'ssh:clone',
@@ -621,7 +632,9 @@ describe('AppLayout LDAP auth handling', () => {
     expect(socket.emit).toHaveBeenCalledWith('ssh:disconnect', expect.anything())
 
     fireEvent.click(screen.getByTestId('select-other'))
+    await flushLazy()
     fireEvent.click(screen.getByTestId('close-other-pane'))
+    await flushLazy()
     expect(
       socket.emit.mock.calls.filter(([event]) => event === 'ssh:disconnect'),
     ).toHaveLength(2)
@@ -843,6 +856,7 @@ describe('AppLayout LDAP auth handling', () => {
     expect(terminalStore.getState().tabs.map(tab => tab.id)).toEqual(['a', 'b'])
     expect(terminalStore.getState().activeTabId).toBe('b')
     expect(layoutStore.getState().root).toBeNull()
+    await flushLazy()
   })
 
   it('closes every inactive tab immediately and loads a saved session', async () => {
@@ -897,6 +911,7 @@ describe('AppLayout LDAP auth handling', () => {
     fireEvent.click(screen.getByTestId('toggle-sidebar'))
     expect(screen.getByTestId('load-saved-session')).toBeInTheDocument()
     fireEvent.click(screen.getByTestId('load-saved-session'))
+    await screen.findByTestId('terminal-pane')
     expect(screen.queryByTestId('load-saved-session')).not.toBeInTheDocument()
     expect(terminalStore.getState().tabs.at(-1)).toEqual(expect.objectContaining({
       label: 'Saved',
@@ -962,7 +977,7 @@ describe('AppLayout LDAP auth handling', () => {
     await waitFor(() => expect(layoutStore.getState().root).not.toBeNull())
     expect(terminalStore.getState().activeTabId).toBe('terminal-tab')
 
-    terminalStore.setState({ activeTabId: 'third-tab' })
+    act(() => terminalStore.setState({ activeTabId: 'third-tab' }))
     fireEvent.click(screen.getByTestId('open-broadcast'))
     fireEvent.click(await screen.findByRole('button', { name: 'Start mocked broadcast' }))
     await waitFor(() => expect(screen.queryByText('Start mocked broadcast')).not.toBeInTheDocument())
@@ -1060,6 +1075,7 @@ describe('AppLayout LDAP auth handling', () => {
     act(() => mountedLayout.getState().exitSplitMode())
     fireEvent.click(screen.getByRole('button', { name: 'Close tab' }))
     expect(mountedLayout.getState().root).toBeNull()
+    await flushLazy()
   })
 
   it('renders the tab stack when a split exists but no tab is active', async () => {

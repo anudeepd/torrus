@@ -12,6 +12,7 @@ import {
   clearMockTerminalInstances,
   setMockFitDimensions,
   setMockTerminalConstructorError,
+  setMockAddonConstructorError,
   setMockTerminalHasFallbackTextarea,
   setMockTerminalHasTextarea,
 } from '@/test/mocks/xterm'
@@ -301,6 +302,7 @@ describe('TerminalPane', () => {
       await waitFor(() => {
         expect(mockTerminalInstances.length).toBeGreaterThan(0)
       })
+      await act(async () => { await Promise.resolve() })
       return { socket, term: mockTerminalInstances[mockTerminalInstances.length - 1] }
     }
 
@@ -603,9 +605,7 @@ describe('TerminalPane', () => {
     })
 
     const term = mockTerminalInstances[mockTerminalInstances.length - 1]
-    act(() => {
-      expect(term.simulateKey({ key: 'f', ctrlKey: true })).toBe(false)
-    })
+    act(() => expect(term.simulateKey({ key: 'f', ctrlKey: true })).toBe(false))
     expect(term.lastKeyEvent?.defaultPrevented).toBe(true)
 
     const input = await screen.findByRole('textbox', { name: 'Find in terminal' })
@@ -1171,8 +1171,22 @@ describe('TerminalPane', () => {
         />,
       )
       await waitFor(() => expect(mockTerminalInstances.length).toBeGreaterThan(0))
+      await act(async () => { await Promise.resolve() })
       return { socket, term: mockTerminalInstances.at(-1)!, view }
     }
+
+    it('falls back to the canvas renderer when optional addons fail', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+      setMockAddonConstructorError(new Error('addon failed'))
+      await renderConnected('addon-fallback')
+
+      expect(warn).toHaveBeenCalledWith('Ligatures unavailable', expect.any(Error))
+      expect(warn).toHaveBeenCalledWith(
+        'WebGL renderer unavailable; using the canvas renderer',
+        expect.any(Error),
+      )
+      expect(warn).toHaveBeenCalledWith('Inline image support unavailable', expect.any(Error))
+    })
 
     it('maps every custom key path to the right terminal action', async () => {
       const tabId = 'keys'
@@ -1181,7 +1195,7 @@ describe('TerminalPane', () => {
       tabButton.id = `torrus-tab-${tabId}`
       document.body.appendChild(tabButton)
 
-      expect(term.simulateKey({ key: 'F6' })).toBe(false)
+      act(() => expect(term.simulateKey({ key: 'F6' })).toBe(false))
       expect(document.activeElement).toBe(tabButton)
 
       socket.emit.mockClear()
@@ -1205,7 +1219,7 @@ describe('TerminalPane', () => {
         expect(term.simulateKey(init)).toBe(false)
       }
 
-      expect(term.simulateKey({ key: 'f', ctrlKey: true })).toBe(false)
+      act(() => expect(term.simulateKey({ key: 'f', ctrlKey: true })).toBe(false))
       expect(await screen.findByRole('textbox', { name: 'Find in terminal' })).toBeInTheDocument()
       fireEvent.keyDown(screen.getByRole('textbox', { name: 'Find in terminal' }), { key: 'Escape' })
 

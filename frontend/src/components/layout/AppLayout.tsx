@@ -167,8 +167,9 @@ export default function AppLayout({ navigateToAdmin = () => window.location.assi
     }
   }, [])
 
-  // Socket.IO bypasses FastAPI middleware, so expired LDAP sessions are reported
-  // by socket events. Send the browser through LDAPGate instead of showing the SSH form.
+  // Socket.IO bypasses the HTTP auth layer, so expired LDAP sessions are reported
+  // by socket events. Send the browser through the LDAP login page instead of
+  // showing the SSH form.
   useEffect(() => {
     const onError = (payload: AuthErrorPayload | undefined) => {
       if (payload?.code !== 'auth_required') return
