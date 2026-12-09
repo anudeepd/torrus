@@ -2288,7 +2288,7 @@ async fn upload_init_rejects_revoked_actor_extension() {
 async fn socketio_revoked_actor_lifecycle_is_enforced() {
     let (state, dir) = test_state();
     let path = dir.path().join("ldapgate.yaml");
-    let yaml = "ldap:\n  url: ldaps://ldap.example.com:636\n  bind_dn: cn=svc,dc=example,dc=com\n  bind_password: secret\n  base_dn: dc=example,dc=com\n  user_filter: \"(uid={username})\"\n  allowed_users: [alice, bob, charlie]\nproxy:\n  secret_key: \"p8Kq2vN7xR4mT9wY6cJ3hF5sD1aL0zB8\"\n";
+    let yaml = "ldap:\n  url: ldaps://ldap.example.com:636\n  bind_dn: cn=svc,dc=example,dc=com\n  bind_password: secret\n  base_dn: dc=example,dc=com\n  user_filter: \"(uid={username})\"\n  allowed_users: [alice, bob, charlie, dave]\nproxy:\n  secret_key: \"p8Kq2vN7xR4mT9wY6cJ3hF5sD1aL0zB8\"\n";
     std::fs::write(&path, yaml).unwrap();
     let ldap = ldapgate::Config::from_path(&path).unwrap();
     let auth = ldapgate::AuthState::from_config(ldap).unwrap();
@@ -2410,27 +2410,48 @@ async fn socketio_revoked_actor_lifecycle_is_enforced() {
     assert_eq!(disabled.status(), StatusCode::OK);
     let _revoked_bob = connect_user("bob").await;
 
+    assert!(
+        super::check_session_owner(&state, &SessionKey::new("missing", "tab"), "alice").is_ok()
+    );
+
     let charlie_sid = connect_user("charlie").await;
     admin.policy_mutate("charlie", false, None).unwrap();
-    for packet in [
-        r#"42["ssh:connect",{"session_id":"revoked-s","tab_id":"revoked-t","host":"example.test","username":"u","password":"p"}]"#,
-        r#"42["ssh:input",{"session_id":"revoked-s","tab_id":"revoked-t","data":"x"}]"#,
-    ] {
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(axum::http::Method::POST)
-                    .uri(format!(
-                        "/socket.io/?EIO=4&transport=polling&sid={charlie_sid}"
-                    ))
-                    .header("x-test-user", "charlie")
-                    .body(Body::from(packet))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        tokio::task::yield_now().await;
-    }
+    let input_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(axum::http::Method::POST)
+                .uri(format!(
+                    "/socket.io/?EIO=4&transport=polling&sid={charlie_sid}"
+                ))
+                .header("x-test-user", "charlie")
+                .body(Body::from(
+                    r#"42["ssh:input",{"session_id":"revoked-s","tab_id":"revoked-t","data":"x"}]"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(input_resp.status(), StatusCode::OK);
+    tokio::task::yield_now().await;
+
+    let dave_sid = connect_user("dave").await;
+    admin.policy_mutate("dave", false, None).unwrap();
+    let connect_resp = app
+        .oneshot(
+            Request::builder()
+                .method(axum::http::Method::POST)
+                .uri(format!(
+                    "/socket.io/?EIO=4&transport=polling&sid={dave_sid}"
+                ))
+                .header("x-test-user", "dave")
+                .body(Body::from(
+                    r#"42["ssh:connect",{"session_id":"revoked-s","tab_id":"revoked-t","host":"example.test","username":"u","password":"p"}]"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(connect_resp.status(), StatusCode::OK);
+    tokio::task::yield_now().await;
 }

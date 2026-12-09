@@ -456,7 +456,7 @@ impl SftpManager {
         let tab = tab.clone();
         let (reader, writer) = tokio::io::duplex(256 * 1024);
         tokio::spawn(async move {
-            if let Err(err) = write_zip(&tab, items, writer).await {
+            if let Err(err) = write_zip(&tab.client, items, writer).await {
                 tracing::warn!(tab = %tab.tab_id, error = %err, "bulk zip stream aborted");
             }
         });
@@ -850,7 +850,7 @@ async fn walk_directory(
 }
 
 async fn write_zip(
-    tab: &SftpTab,
+    client: &SftpSession,
     items: Vec<ZipItem>,
     writer: tokio::io::DuplexStream,
 ) -> anyhow::Result<()> {
@@ -859,7 +859,7 @@ async fn write_zip(
 
     let mut zip = ZipFileWriter::with_tokio(writer);
     for item in items {
-        let mut file = match tab.client.open(&item.path).await {
+        let mut file = match client.open(&item.path).await {
             Ok(file) => file,
             Err(err) => {
                 tracing::warn!(path = %item.path, error = %err, "zip member could not be opened");

@@ -297,6 +297,14 @@ const main = async () => {
     })
   })
   await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('second admin:unsubscribe ack timed out')), 8000)
+    socket.emit('admin:unsubscribe', ack => {
+      clearTimeout(timer)
+      if (!ack?.ok) reject(new Error('second admin:unsubscribe failed'))
+      else resolve(ack)
+    })
+  })
+  await new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error('third admin:subscribe ack timed out')), 8000)
     socket.emit('admin:subscribe', ack => {
       clearTimeout(timer)

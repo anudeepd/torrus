@@ -1311,6 +1311,23 @@ struct BulkRequest {
     paths: Vec<String>,
 }
 
+fn check_session_owner(
+    state: &AppState,
+    source_key: &SessionKey,
+    actor: &str,
+) -> Result<(), Response> {
+    if let Some(owner) = state.sessions.owner(source_key)
+        && !owner_matches(&owner, actor)
+    {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "session_owner_mismatch",
+            "Session is not available.",
+        ));
+    }
+    Ok(())
+}
+
 fn require_sftp_tab_owner(
     state: &AppState,
     tab_id: &str,
@@ -1324,17 +1341,11 @@ fn require_sftp_tab_owner(
             "Session is not available.",
         ));
     };
-    if let Some(owner) = state
-        .sessions
-        .owner(&SessionKey::new(&tab.session_id, &tab.source_tab_id))
-        && !owner_matches(&owner, actor)
-    {
-        return Err(api_error(
-            StatusCode::FORBIDDEN,
-            "session_owner_mismatch",
-            "Session is not available.",
-        ));
-    }
+    check_session_owner(
+        state,
+        &SessionKey::new(&tab.session_id, &tab.source_tab_id),
+        actor,
+    )?;
     Ok(tab)
 }
 

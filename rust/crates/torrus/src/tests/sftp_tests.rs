@@ -184,3 +184,73 @@ fn error_helpers_map_transport_failures() {
     let path = sftp_path_error::<&str>("/x")("boom");
     assert!(!path.message.is_empty());
 }
+
+#[tokio::test]
+async fn write_zip_breaks_cleanly_when_entry_cannot_be_started() {
+    use russh_sftp::protocol::{Handle, OpenFlags, Status, StatusCode, Version};
+
+    struct OpenServer;
+
+    impl russh_sftp::server::Handler for OpenServer {
+        type Error = StatusCode;
+
+        fn unimplemented(&self) -> Self::Error {
+            StatusCode::OpUnsupported
+        }
+
+        async fn init(
+            &mut self,
+            _version: u32,
+            _extensions: HashMap<String, String>,
+        ) -> Result<Version, Self::Error> {
+            Ok(Version::new())
+        }
+
+        async fn open(
+            &mut self,
+            id: u32,
+            _filename: String,
+            _pflags: OpenFlags,
+            _attrs: FileAttributes,
+        ) -> Result<Handle, Self::Error> {
+            Ok(Handle {
+                id,
+                handle: "h1".into(),
+            })
+        }
+
+        async fn close(
+            &mut self,
+            id: u32,
+            _handle: russh_sftp::protocol::SftpHandle,
+        ) -> Result<Status, Self::Error> {
+            Ok(Status {
+                id,
+                status_code: StatusCode::Ok,
+                error_message: String::new(),
+                language_tag: String::new(),
+            })
+        }
+    }
+
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(async move {
+        russh_sftp::server::run(server_io, OpenServer).await;
+    });
+    let session = russh_sftp::client::SftpSession::new(client_io)
+        .await
+        .unwrap();
+    let (reader, writer) = tokio::io::duplex(1);
+    drop(reader);
+    let result = write_zip(
+        &session,
+        vec![ZipItem {
+            path: "/a.txt".to_string(),
+            arcname: "a.txt".to_string(),
+            size: 1,
+        }],
+        writer,
+    )
+    .await;
+    assert!(result.is_err());
+}
