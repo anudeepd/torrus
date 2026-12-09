@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use chrono::{SecondsFormat, Utc};
-use rusqlite::types::Value as SqlValue;
+use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{Connection, params_from_iter};
 use serde_json::{Value, json};
 
@@ -132,6 +132,7 @@ impl AuditStore {
         connection.pragma_update(None, "journal_mode", "WAL")?;
         connection.busy_timeout(Duration::from_secs(30))?;
         connection.execute_batch(SCHEMA)?;
+        migrate_legacy_columns(&connection)?;
         restrict(&path, 0o600);
         Ok(Arc::new(Self {
             inner: Arc::new(Inner {
@@ -270,7 +271,9 @@ impl AuditStore {
     pub fn activity(&self, filter: &AuditFilter) -> anyhow::Result<Vec<Value>> {
         let limit = filter.limit.clamp(1, 100);
         let terminal_kind = match filter.kind.as_deref() {
-            Some("command" | "sensitive" | "terminal_input") => filter.kind.as_deref(),
+            Some("command" | "sensitive" | "terminal_input" | "raw_input") => {
+                filter.kind.as_deref()
+            }
             _ => None,
         };
         let sftp_operation = filter
@@ -384,7 +387,10 @@ impl AuditStore {
             }
         }
         if let Some(kind) = &filter.kind
-            && matches!(kind.as_str(), "command" | "sensitive" | "terminal_input")
+            && matches!(
+                kind.as_str(),
+                "command" | "sensitive" | "terminal_input" | "raw_input"
+            )
         {
             clauses.push("event_kind = ?".to_string());
             values.push(SqlValue::Text(kind.clone()));
@@ -403,7 +409,11 @@ impl AuditStore {
         );
         let mut statement = db.prepare(&sql)?;
         let rows = statement.query_map(params_from_iter(values), |row| {
-            let data: Vec<u8> = row.get(8)?;
+            let data: Vec<u8> = match row.get_ref(8)? {
+                ValueRef::Blob(bytes) => bytes.to_vec(),
+                ValueRef::Text(bytes) => bytes.to_vec(),
+                _ => Vec::new(),
+            };
             let kind: String = row.get(9)?;
             Ok(json!({
                 "event_id": row.get::<_, i64>(0)?,
@@ -486,6 +496,45 @@ impl AuditStore {
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(Into::into)
     }
+}
+
+fn migrate_legacy_columns(connection: &Connection) -> anyhow::Result<()> {
+    ensure_columns(
+        connection,
+        "terminal_input_events",
+        &[
+            ("ssh_host", "TEXT"),
+            ("ssh_port", "INTEGER"),
+            ("ssh_username", "TEXT"),
+            ("event_kind", "TEXT NOT NULL DEFAULT 'terminal_input'"),
+        ],
+    )?;
+    ensure_columns(
+        connection,
+        "sftp_events",
+        &[("detail", "TEXT NOT NULL DEFAULT ''")],
+    )?;
+    Ok(())
+}
+
+fn ensure_columns(
+    connection: &Connection,
+    table: &str,
+    columns: &[(&str, &str)],
+) -> anyhow::Result<()> {
+    let mut statement = connection.prepare(&format!("PRAGMA table_info({table})"))?;
+    let existing = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (name, definition) in columns {
+        if !existing.iter().any(|column| column == name) {
+            connection.execute(
+                &format!("ALTER TABLE {table} ADD COLUMN {name} {definition}"),
+                [],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn default_path() -> PathBuf {

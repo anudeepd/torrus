@@ -363,3 +363,69 @@ fn full_input_buffer_drops_extra_printable_bytes() {
     let command = items.iter().find(|item| item["kind"] == "command").unwrap();
     assert_eq!(command["input"].as_str().unwrap().len(), MAX_INPUT_BUFFER);
 }
+
+#[test]
+fn opens_legacy_python_audit_db_and_reads_raw_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audit.db");
+    {
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE terminal_input_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                occurred_at TEXT NOT NULL,
+                ldap_username TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                tab_id TEXT NOT NULL,
+                input_data BLOB NOT NULL
+            );
+            CREATE TABLE sftp_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                occurred_at TEXT NOT NULL,
+                ldap_username TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                tab_id TEXT NOT NULL,
+                ssh_host TEXT,
+                ssh_port INTEGER,
+                ssh_username TEXT,
+                operation TEXT NOT NULL,
+                path TEXT NOT NULL,
+                size INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO terminal_input_events (occurred_at, ldap_username, session_id, tab_id, input_data)
+            VALUES ('2026-01-01T00:00:00Z', 'alice', 's1', 't1', 'uptime');
+            INSERT INTO sftp_events (occurred_at, ldap_username, session_id, tab_id, ssh_host, ssh_port, ssh_username, operation, path, size)
+            VALUES ('2026-01-01T00:01:00Z', 'alice', 's1', 't1', 'db01', 22, 'tester', 'download', '/etc/hosts', 12);",
+        )
+        .unwrap();
+    }
+
+    let audit = AuditStore::open(Some(path)).unwrap();
+    {
+        let db = audit.inner.db.lock().unwrap();
+        db.execute(
+            "INSERT INTO terminal_input_events
+             (occurred_at, ldap_username, session_id, tab_id, ssh_host, ssh_port, ssh_username, input_data, event_kind)
+             VALUES ('2026-01-01T00:02:00Z', 'alice', 's1', 't1', 'db01', 22, 'tester', X'69640a', 'raw_input')",
+            [],
+        )
+        .unwrap();
+    }
+
+    let items = all(&audit);
+    assert_eq!(items.len(), 3);
+    assert!(items.iter().any(|item| item["input"] == "uptime"));
+    assert!(
+        items
+            .iter()
+            .any(|item| item["kind"] == "raw_input" && item["input"] == "id\n")
+    );
+    let raw_only = audit
+        .activity(&AuditFilter {
+            kind: Some("raw_input".to_string()),
+            limit: 100,
+            ..AuditFilter::default()
+        })
+        .unwrap();
+    assert_eq!(raw_only.len(), 1);
+}

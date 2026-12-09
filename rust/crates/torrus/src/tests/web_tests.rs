@@ -809,6 +809,10 @@ async fn shell_fallback_and_security_headers_are_covered() {
             .headers()
             .contains_key(header::CONTENT_SECURITY_POLICY)
     );
+    let csp = response.headers()[header::CONTENT_SECURITY_POLICY]
+        .to_str()
+        .unwrap();
+    assert!(csp.contains("style-src-attr 'unsafe-inline'"), "{csp}");
     assert_eq!(response.headers()[header::X_FRAME_OPTIONS], "DENY");
     assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
     let response = app

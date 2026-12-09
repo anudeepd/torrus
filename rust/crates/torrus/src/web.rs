@@ -155,7 +155,10 @@ pub fn api_router(state: AppState) -> Router {
         .route("/sessions/{session_id}/{tab_id}/capture", get(api_capture))
         .route("/sessions/{session_id}/{tab_id}/wait", post(api_wait))
         .layer(DefaultBodyLimit::max(16 * 1024 * 1024));
-    Router::new().nest("/api/v1", api).with_state(state)
+    Router::new()
+        .nest("/api/v1", api)
+        .layer(middleware::from_fn(security_headers))
+        .with_state(state)
 }
 
 pub fn router_without_api(state: AppState, io_layer: SocketIoLayer) -> Router {
@@ -216,11 +219,11 @@ pub fn router_without_api(state: AppState, io_layer: SocketIoLayer) -> Router {
         .fallback(serve_fallback)
         .with_state(state)
         .layer(io_layer)
+        .layer(middleware::from_fn(security_headers))
 }
 
 pub fn finish_router(app: Router) -> Router {
-    app.layer(middleware::from_fn(security_headers))
-        .layer(CompressionLayer::new())
+    app.layer(CompressionLayer::new())
         .layer(CatchPanicLayer::new())
 }
 
@@ -1796,7 +1799,7 @@ async fn security_headers(mut request: Request, next: Next) -> Response {
     let style_src = format!("style-src 'self' 'nonce-{nonce}'");
     let csp = format!(
         "default-src 'self'; connect-src 'self'; script-src 'self' 'wasm-unsafe-eval'; {style_src}; \
-         img-src 'self' data:; font-src 'self' data:; manifest-src 'self'; \
+         style-src-attr 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; manifest-src 'self'; \
          frame-ancestors 'none'; form-action 'self'; base-uri 'self'; object-src 'none'"
     );
     let value = HeaderValue::from_str(&csp).expect("valid CSP header");

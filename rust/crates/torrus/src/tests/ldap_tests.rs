@@ -221,6 +221,7 @@ async fn api_v1_allows_bearer_auth_and_metrics_require_ldap_session() {
     assert_eq!(api_anon.status(), StatusCode::UNAUTHORIZED);
 
     let api_ok = app
+        .clone()
         .oneshot(
             Request::builder()
                 .uri("/api/v1/sessions")
@@ -231,12 +232,123 @@ async fn api_v1_allows_bearer_auth_and_metrics_require_ldap_session() {
         .await
         .unwrap();
     assert_eq!(api_ok.status(), StatusCode::OK);
+    assert!(
+        api_ok
+            .headers()
+            .contains_key(header::CONTENT_SECURITY_POLICY)
+    );
+}
+
+#[tokio::test]
+async fn ldap_router_preserves_shell_csp_nonce_wasm_and_branded_login() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config {
+        known_hosts: dir.path().join("known_hosts"),
+        sessions_file: dir.path().join("sessions.json"),
+        ..Config::default()
+    };
+    let config = std::sync::Arc::new(config);
+    let store = std::sync::Arc::new(crate::hostkeys::HostKeyStore::new(
+        config.known_hosts.clone(),
+        false,
+    ));
+    let sftp = crate::sftp::SftpManager::new(config.clone());
+    let sessions = crate::session::SessionManager::new(config.clone(), store);
+    sessions.set_sftp_manager(&sftp);
+    let uploads = crate::upload::UploadStore::new(config.clone(), sftp.clone());
+    let state = crate::web::AppState::new(config.clone(), sessions, sftp, uploads);
+    let (io_layer, _io) = socketioxide::SocketIo::new_layer();
+
+    let yaml = format!("{LDAP_YAML}  app_name: Internal Apps\n");
+    let mut ldap = ldapgate::Config::from_yaml(&yaml).unwrap();
+    augment_ldap_config(&mut ldap);
+    let directory =
+        std::sync::Arc::new(ldapgate::StaticDirectory::new().with_user("alice", "secret"));
+    let auth = ldapgate::AuthState::new(ldap, directory)
+        .unwrap()
+        .with_login_renderer(std::sync::Arc::new(render_login_page));
+    let admin = crate::admin::AdminState::new(&config, Some(auth.clone()));
+
+    let app = crate::web::router_without_api(state.clone(), io_layer)
+        .layer(axum::Extension(admin))
+        .layer(axum::middleware::from_fn_with_state(
+            auth,
+            ldapgate::middleware,
+        ))
+        .merge(crate::web::api_router(state));
+    let app = crate::web::finish_router(app);
+
+    let login = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/_auth/login")
+                .header(header::ACCEPT, "text/html")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login.status(), StatusCode::OK);
+    let login_html = String::from_utf8(
+        to_bytes(login.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(login_html.contains("<title>Sign in — Torrus</title>"));
+    assert!(login_html.contains("<h1 class=\"logo-text\">Torrus</h1>"));
+    assert!(!login_html.contains("Internal Apps"));
+
+    let credentials = base64::engine::general_purpose::STANDARD.encode("alice:secret");
+    let shell = app
+        .oneshot(
+            Request::builder()
+                .uri("/")
+                .header(header::AUTHORIZATION, format!("Basic {credentials}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(shell.status(), StatusCode::OK);
+    let csp = shell
+        .headers()
+        .get(header::CONTENT_SECURITY_POLICY)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let html = String::from_utf8(
+        to_bytes(shell.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    let marker = "<meta name=\"csp-style-nonce\" content=\"";
+    let start = html.find(marker).expect("csp-style-nonce meta tag") + marker.len();
+    let end = start + html[start..].find('"').unwrap();
+    let nonce = &html[start..end];
+    assert!(
+        csp.contains(&format!("style-src 'self' 'nonce-{nonce}'")),
+        "expected style nonce {nonce} in CSP: {csp}"
+    );
+    assert!(
+        csp.contains("script-src 'self' 'wasm-unsafe-eval'"),
+        "expected wasm-unsafe-eval in CSP: {csp}"
+    );
+    assert!(
+        csp.contains("style-src-attr 'unsafe-inline'"),
+        "expected style-src-attr 'unsafe-inline' in CSP: {csp}"
+    );
 }
 
 #[test]
 fn render_login_page_renders_theme_and_escapes_fields() {
     let plain = render_login_page(&ldapgate::LoginRender {
-        app_name: "Torrus",
+        app_name: "Internal Apps",
         action: "/_auth/login",
         csrf: "csrf-token",
         redirect: "",
@@ -244,6 +356,8 @@ fn render_login_page_renders_theme_and_escapes_fields() {
         nonce: "nonce-1",
     });
     assert!(plain.contains("<title>Sign in — Torrus</title>"));
+    assert!(plain.contains("<h1 class=\"logo-text\">Torrus</h1>"));
+    assert!(!plain.contains("Internal Apps"));
     assert!(plain.contains("torrus:login:username"));
     assert!(plain.contains("const hasError = false;"));
     assert!(plain.contains("autofocus"));
@@ -258,7 +372,7 @@ fn render_login_page_renders_theme_and_escapes_fields() {
         error: Some("Bad <creds> & \"quote\""),
         nonce: "nonce<>",
     });
-    assert!(with_error.contains("Torrus &lt;Prod&gt;"));
+    assert!(with_error.contains("<title>Sign in — Torrus</title>"));
     assert!(with_error.contains("action=\"/_auth/login?a=1&amp;b=2\""));
     assert!(with_error.contains("Bad &lt;creds&gt; &amp; &quot;quote&quot;"));
     assert!(

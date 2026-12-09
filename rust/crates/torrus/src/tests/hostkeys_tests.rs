@@ -272,3 +272,140 @@ async fn record_reports_parent_creation_failures() {
             .is_err()
     );
 }
+
+fn random_key_alg(algorithm: ssh_key::Algorithm) -> PublicKeyOrCertificate {
+    use rand010::SeedableRng as _;
+    let mut rng = rand010::rngs::StdRng::try_from_rng(&mut rand010::rngs::SysRng).unwrap();
+    russh::keys::PrivateKey::random(&mut rng, algorithm)
+        .unwrap()
+        .public_key()
+        .clone()
+        .into()
+}
+
+#[tokio::test]
+async fn accepts_openssh_padded_ecdsa_known_hosts_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("known_hosts");
+    let p256 = random_key_alg(ssh_key::Algorithm::Ecdsa {
+        curve: ssh_key::EcdsaCurve::NistP256,
+    });
+    let p384 = random_key_alg(ssh_key::Algorithm::Ecdsa {
+        curve: ssh_key::EcdsaCurve::NistP384,
+    });
+    let p256_openssh = public_key_of(&p256).to_openssh().unwrap();
+    let p384_openssh = public_key_of(&p384).to_openssh().unwrap();
+    assert!(p256_openssh.ends_with('='), "{p256_openssh}");
+    assert!(p384_openssh.ends_with("=="), "{p384_openssh}");
+
+    std::fs::write(
+        &path,
+        format!("p256.test {p256_openssh}\np384.test {p384_openssh}\n"),
+    )
+    .unwrap();
+    let store = HostKeyStore::new(path.clone(), false);
+    assert_eq!(
+        store.verify("p256.test", 22, &p256).await.unwrap(),
+        VerifyOutcome::Accepted
+    );
+    assert_eq!(
+        store.verify("p384.test", 22, &p384).await.unwrap(),
+        VerifyOutcome::Accepted
+    );
+
+    assert!(matches!(
+        store
+            .verify("recorded-ecdsa.test", 22, &p256)
+            .await
+            .unwrap(),
+        VerifyOutcome::Recorded { .. }
+    ));
+    let recorded_text = std::fs::read_to_string(&path).unwrap();
+    let recorded_line = recorded_text
+        .lines()
+        .find(|line| line.starts_with("recorded-ecdsa.test "))
+        .unwrap();
+    let (_, key_and_blob) = recorded_line.split_once(' ').unwrap();
+    assert!(key_and_blob.ends_with('='), "{recorded_line}");
+    assert!(PublicKey::from_openssh(key_and_blob).is_ok());
+}
+
+#[tokio::test]
+async fn accepts_legacy_unpadded_entries_and_formats_fingerprint() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("known_hosts");
+    let p256 = random_key_alg(ssh_key::Algorithm::Ecdsa {
+        curve: ssh_key::EcdsaCurve::NistP256,
+    });
+    let other_p256 = random_key_alg(ssh_key::Algorithm::Ecdsa {
+        curve: ssh_key::EcdsaCurve::NistP256,
+    });
+    let pubkey = public_key_of(&p256);
+    let unpadded =
+        base64::engine::general_purpose::STANDARD_NO_PAD.encode(pubkey.to_bytes().unwrap());
+    std::fs::write(
+        &path,
+        format!("legacy.test {} {unpadded}\n", pubkey.algorithm().as_str()),
+    )
+    .unwrap();
+
+    let store = HostKeyStore::new(path, false);
+    assert_eq!(
+        store.verify("legacy.test", 22, &p256).await.unwrap(),
+        VerifyOutcome::Accepted
+    );
+    let outcome = store.verify("legacy.test", 22, &other_p256).await.unwrap();
+    match outcome {
+        VerifyOutcome::Mismatch { expected, .. } => {
+            assert_eq!(expected.len(), 1);
+            assert!(expected[0].starts_with("SHA256:"), "{expected:?}");
+        }
+        other => panic!("expected mismatch, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn non_default_port_ignores_port_22_entry_and_revoked_matches_specific_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("known_hosts");
+    let key22 = random_key();
+    let key2222 = random_key();
+    let revoked_key = random_key();
+    let active_key = random_key();
+
+    let pub22 = public_key_of(&key22).to_openssh().unwrap();
+    let pub_revoked = public_key_of(&revoked_key).to_openssh().unwrap();
+    let pub_active = public_key_of(&active_key).to_openssh().unwrap();
+    let salt = b"0123456789abcdef";
+    let mut mac = HmacSha1::new_from_slice(salt).unwrap();
+    mac.update(b"hashed.test");
+    let digest = mac.finalize().into_bytes();
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let hashed_line = format!("|1|{}|{} {pub22}\n", b64.encode(salt), b64.encode(digest));
+
+    std::fs::write(
+        &path,
+        format!(
+            "example.test {pub22}\n{hashed_line}@revoked rotate.test {pub_revoked}\nrotate.test {pub_active}\n"
+        ),
+    )
+    .unwrap();
+
+    let store = HostKeyStore::new(path, false);
+    assert!(matches!(
+        store.verify("example.test", 2222, &key2222).await.unwrap(),
+        VerifyOutcome::Recorded { .. }
+    ));
+    assert!(matches!(
+        store.verify("hashed.test", 2222, &key2222).await.unwrap(),
+        VerifyOutcome::Recorded { .. }
+    ));
+    assert!(matches!(
+        store.verify("rotate.test", 22, &revoked_key).await.unwrap(),
+        VerifyOutcome::Mismatch { .. }
+    ));
+    assert_eq!(
+        store.verify("rotate.test", 22, &active_key).await.unwrap(),
+        VerifyOutcome::Accepted
+    );
+}

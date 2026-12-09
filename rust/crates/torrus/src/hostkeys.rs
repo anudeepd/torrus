@@ -79,7 +79,7 @@ impl HostKeyStore {
     ) -> anyhow::Result<VerifyOutcome> {
         let public = public_key_of(key);
         let key_type = public.algorithm().as_str().to_string();
-        let blob = base64::engine::general_purpose::STANDARD_NO_PAD
+        let blob = base64::engine::general_purpose::STANDARD
             .encode(public.to_bytes().context("encoding server host key")?);
         let fingerprint = public.fingerprint(HashAlg::Sha256).to_string();
 
@@ -91,18 +91,22 @@ impl HostKeyStore {
             .filter(|e| e.key_type == key_type)
             .collect();
 
-        if same_type.iter().any(|e| e.revoked) {
+        if same_type
+            .iter()
+            .any(|e| e.revoked && blobs_match(&e.blob, &blob))
+        {
             return Ok(VerifyOutcome::Mismatch {
                 expected: vec!["revoked by known_hosts marker".to_string()],
                 got: fingerprint,
                 key_type,
             });
         }
-        if same_type.iter().any(|e| e.blob == blob) {
+        let active: Vec<&KnownEntry> = same_type.into_iter().filter(|e| !e.revoked).collect();
+        if active.iter().any(|e| blobs_match(&e.blob, &blob)) {
             return Ok(VerifyOutcome::Accepted);
         }
-        if !same_type.is_empty() {
-            let expected = same_type
+        if !active.is_empty() {
+            let expected = active
                 .iter()
                 .map(|e| describe_entry(&e.key_type, &e.blob))
                 .collect();
@@ -195,8 +199,23 @@ fn public_key_of(key: &PublicKeyOrCertificate) -> PublicKey {
     }
 }
 
+fn blobs_match(left: &str, right: &str) -> bool {
+    left.trim_end_matches('=') == right.trim_end_matches('=')
+}
+
+fn pad_base64(blob: &str) -> String {
+    let trimmed = blob.trim_end_matches('=');
+    let pad = (4 - (trimmed.len() % 4)) % 4;
+    let mut out = String::with_capacity(trimmed.len() + pad);
+    out.push_str(trimmed);
+    for _ in 0..pad {
+        out.push('=');
+    }
+    out
+}
+
 fn describe_entry(key_type: &str, blob: &str) -> String {
-    let text = format!("{key_type} {blob}");
+    let text = format!("{key_type} {}", pad_base64(blob));
     PublicKey::from_openssh(&text)
         .map(|key| key.fingerprint(HashAlg::Sha256).to_string())
         .unwrap_or(text)
@@ -288,14 +307,17 @@ fn matching_entries<'a>(entries: &'a [KnownEntry], host: &str, port: u16) -> Vec
 fn pattern_matches(pattern: &str, host: &str, port: u16) -> bool {
     let bracketed = format!("[{host}]:{port}");
     if pattern.starts_with("|1|") {
-        return hashed_pattern_matches(pattern, host)
-            || hashed_pattern_matches(pattern, &bracketed);
+        return if port == 22 {
+            hashed_pattern_matches(pattern, host) || hashed_pattern_matches(pattern, &bracketed)
+        } else {
+            hashed_pattern_matches(pattern, &bracketed)
+        };
     }
     let pattern = pattern.to_ascii_lowercase();
     if pattern.contains('[') {
         return glob_match(&pattern, &bracketed);
     }
-    glob_match(&pattern, host)
+    port == 22 && glob_match(&pattern, host)
 }
 
 fn hashed_pattern_matches(pattern: &str, host: &str) -> bool {

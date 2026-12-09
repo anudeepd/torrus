@@ -92,7 +92,6 @@ pub fn render_login_page(context: &ldapgate::LoginRender<'_>) -> String {
         (" autofocus", "", "false")
     };
     LOGIN_TEMPLATE
-        .replace("__APP_NAME__", &escape_html(context.app_name))
         .replace("__CSRF_NONCE__", &escape_html(context.nonce))
         .replace("__ERROR_BLOCK__", &error_block)
         .replace("__LOGIN_PATH__", &escape_html(context.action))
