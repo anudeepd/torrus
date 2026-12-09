@@ -118,7 +118,8 @@ pub struct Session {
     reader_abort: std::sync::OnceLock<AbortHandle>,
     writer_abort: std::sync::OnceLock<AbortHandle>,
     closed_tx: tokio::sync::watch::Sender<()>,
-    capture: Option<SyncMutex<vt100::Parser>>,
+    pub capture: Option<SyncMutex<vt100::Parser>>,
+    pub persist: bool,
     closed_notify: Notify,
     _permit: OwnedSemaphorePermit,
 }
@@ -151,6 +152,8 @@ struct PersistedSession {
     cols: u32,
     rows: u32,
     capture: bool,
+    #[serde(default)]
+    owner: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -625,6 +628,10 @@ impl SessionManager {
         self.sessions.len()
     }
 
+    pub fn owner(&self, key: &SessionKey) -> Option<String> {
+        self.sessions.get(key).map(|entry| entry.owner.clone())
+    }
+
     async fn persist_add(&self, descriptor: PersistedSession) {
         let key = SessionKey::new(descriptor.session_id.clone(), descriptor.tab_id.clone());
         let json = {
@@ -716,7 +723,7 @@ impl SessionManager {
                 cols: session.cols,
                 rows: session.rows,
                 capture: session.capture,
-                owner: String::new(),
+                owner: session.owner,
             };
             match self.connect_api(request).await {
                 Ok(_) => tracing::info!(key = %key, "restored persisted session"),
@@ -851,7 +858,12 @@ impl SessionManager {
                 .await;
         }
 
-        let ssh = ssh_config::resolve(&self.config.ssh_config, &req.host);
+        let ssh_config_path = self.config.ssh_config.clone();
+        let ssh_host = req.host.clone();
+        let ssh =
+            tokio::task::spawn_blocking(move || ssh_config::resolve(&ssh_config_path, &ssh_host))
+                .await
+                .map_err(|_| SshFailure::new("ssh_error", "SSH config resolution failed."))?;
         if let Some(jump) = &ssh.proxy_jump {
             return Err(SshFailure::new(
                 "proxy_jump_unsupported",
@@ -940,6 +952,7 @@ impl SessionManager {
 
         req.host = connect_host;
         req.port = connect_port;
+        let persist = req.password.is_empty();
         let session = self
             .register(
                 req,
@@ -948,6 +961,7 @@ impl SessionManager {
                 write_half,
                 is_root,
                 permit,
+                persist,
             )
             .await;
         if let Some(socket) = socket {
@@ -1005,6 +1019,7 @@ impl SessionManager {
                 write_half,
                 source.is_root,
                 permit,
+                source.persist,
             )
             .await;
         let sid = socket.id.to_string();
@@ -1013,6 +1028,7 @@ impl SessionManager {
         Ok(session)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn register(
         self: &Arc<Self>,
         req: ConnectRequest,
@@ -1021,8 +1037,8 @@ impl SessionManager {
         write_half: ChannelWriteHalf<client::Msg>,
         is_root: bool,
         permit: OwnedSemaphorePermit,
+        persist: bool,
     ) -> Arc<Session> {
-        let persist = req.password.is_empty();
         let descriptor = PersistedSession {
             session_id: req.key.session_id.clone(),
             tab_id: req.key.tab_id.clone(),
@@ -1032,6 +1048,7 @@ impl SessionManager {
             cols: req.cols,
             rows: req.rows,
             capture: req.capture,
+            owner: req.owner.clone(),
         };
         let output = OutputRing::new(self.config.replay_bytes);
         let chunk_capacity = (self.config.input_queue_bytes / self.config.input_chunk_bytes).max(8);
@@ -1075,13 +1092,9 @@ impl SessionManager {
                 SyncMutex::new(vt100::Parser::new(rows, cols, 10_000))
             }),
             closed_notify: Notify::new(),
+            persist,
             _permit: permit,
         });
-        self.sessions.insert(req.key.clone(), session.clone());
-        self.emit_event("opened", &session);
-        if persist {
-            self.persist_add(descriptor).await;
-        }
 
         let writer_task =
             tokio::spawn(write_loop(session.clone(), input_rx, control_rx, closed_rx));
@@ -1091,6 +1104,12 @@ impl SessionManager {
         let key = req.key.clone();
         let reader_task = tokio::spawn(manager.read_loop(session.clone(), read_half, key));
         let _ = session.reader_abort.set(reader_task.abort_handle());
+
+        self.sessions.insert(req.key.clone(), session.clone());
+        self.emit_event("opened", &session);
+        if persist {
+            self.persist_add(descriptor).await;
+        }
 
         tracing::info!(key = %session.key, stream = %session.stream_id, "session established");
         session

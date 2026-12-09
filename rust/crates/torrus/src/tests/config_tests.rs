@@ -1,11 +1,10 @@
 use super::*;
 use std::ffi::OsString;
-use std::sync::Mutex;
-
-static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 fn with_env(vars: &[(&str, Option<&str>)], f: impl FnOnce()) {
-    let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let _guard = TEST_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     let old: Vec<(String, Option<OsString>)> = vars
         .iter()
         .map(|(key, _)| ((*key).to_string(), std::env::var_os(key)))

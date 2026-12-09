@@ -51,6 +51,17 @@ pub fn random_token(bytes: usize) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw)
 }
 
+/// True when an optional authenticated actor is allowed to operate on a resource
+/// owned by `owner`. Unowned resources (`owner.is_empty()`) are only accessible
+/// when authentication is inactive (`actor.trim().is_empty()`).
+pub fn owner_matches(owner: &str, actor: &str) -> bool {
+    let actor = actor.trim();
+    if actor.is_empty() {
+        return owner.is_empty();
+    }
+    !owner.is_empty() && owner.eq_ignore_ascii_case(actor)
+}
+
 /// Random 32-character lowercase hex identifier, used for upload sessions.
 pub fn random_hex_32() -> String {
     let mut raw = [0u8; 16];

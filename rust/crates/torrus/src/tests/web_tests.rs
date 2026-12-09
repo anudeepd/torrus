@@ -509,6 +509,7 @@ async fn upload_wrappers_forward_missing_sessions() {
     assert_eq!(
         upload_put(
             State(state.clone()),
+            RequestActor(None),
             axum::extract::Path("missing".to_string()),
             query.clone(),
             Body::empty()
@@ -520,6 +521,7 @@ async fn upload_wrappers_forward_missing_sessions() {
     assert_eq!(
         upload_complete(
             State(state.clone()),
+            RequestActor(None),
             axum::extract::Path("missing".to_string()),
             query
         )
@@ -604,6 +606,7 @@ async fn upload_and_sftp_http_errors_are_covered() {
     assert_eq!(
         upload_status(
             State(state.clone()),
+            RequestActor(None),
             Path("missing".to_string()),
             Query(HashMap::new())
         )
@@ -614,6 +617,7 @@ async fn upload_and_sftp_http_errors_are_covered() {
     assert_eq!(
         upload_cancel(
             State(state.clone()),
+            RequestActor(None),
             Path("missing".to_string()),
             Query(HashMap::new())
         )
@@ -622,9 +626,13 @@ async fn upload_and_sftp_http_errors_are_covered() {
         StatusCode::NOT_FOUND
     );
     assert_eq!(
-        sftp_download(State(state.clone()), Query(HashMap::new()))
-            .await
-            .status(),
+        sftp_download(
+            State(state.clone()),
+            RequestActor(None),
+            Query(HashMap::new())
+        )
+        .await
+        .status(),
         StatusCode::BAD_REQUEST
     );
     let mut bad_tab = HashMap::new();
@@ -632,7 +640,7 @@ async fn upload_and_sftp_http_errors_are_covered() {
     bad_tab.insert("tab_id".to_string(), "bad!".to_string());
     bad_tab.insert("path".to_string(), "/x".to_string());
     assert_eq!(
-        sftp_download(State(state.clone()), Query(bad_tab))
+        sftp_download(State(state.clone()), RequestActor(None), Query(bad_tab))
             .await
             .status(),
         StatusCode::BAD_REQUEST
@@ -642,7 +650,7 @@ async fn upload_and_sftp_http_errors_are_covered() {
     empty_path.insert("tab_id".to_string(), "api".to_string());
     empty_path.insert("path".to_string(), String::new());
     assert_eq!(
-        sftp_download(State(state.clone()), Query(empty_path))
+        sftp_download(State(state.clone()), RequestActor(None), Query(empty_path))
             .await
             .status(),
         StatusCode::BAD_REQUEST
@@ -652,7 +660,7 @@ async fn upload_and_sftp_http_errors_are_covered() {
     params.insert("tab_id".to_string(), "api".to_string());
     params.insert("path".to_string(), "/x".to_string());
     assert_eq!(
-        sftp_download(State(state.clone()), Query(params))
+        sftp_download(State(state.clone()), RequestActor(None), Query(params))
             .await
             .status(),
         StatusCode::FORBIDDEN
@@ -663,9 +671,13 @@ async fn upload_and_sftp_http_errors_are_covered() {
         paths: vec!["/x".to_string()],
     };
     assert_eq!(
-        sftp_bulk_download(State(state.clone()), Json(invalid_tab_bulk))
-            .await
-            .status(),
+        sftp_bulk_download(
+            State(state.clone()),
+            RequestActor(None),
+            Json(invalid_tab_bulk)
+        )
+        .await
+        .status(),
         StatusCode::BAD_REQUEST
     );
     let empty_path_bulk = BulkRequest {
@@ -674,9 +686,13 @@ async fn upload_and_sftp_http_errors_are_covered() {
         paths: vec![String::new()],
     };
     assert_eq!(
-        sftp_bulk_download(State(state.clone()), Json(empty_path_bulk))
-            .await
-            .status(),
+        sftp_bulk_download(
+            State(state.clone()),
+            RequestActor(None),
+            Json(empty_path_bulk)
+        )
+        .await
+        .status(),
         StatusCode::BAD_REQUEST
     );
     let bulk = BulkRequest {
@@ -685,7 +701,7 @@ async fn upload_and_sftp_http_errors_are_covered() {
         paths: vec!["/x".to_string()],
     };
     assert_eq!(
-        sftp_bulk_download(State(state.clone()), Json(bulk))
+        sftp_bulk_download(State(state.clone()), RequestActor(None), Json(bulk))
             .await
             .status(),
         StatusCode::FORBIDDEN
@@ -696,7 +712,7 @@ async fn upload_and_sftp_http_errors_are_covered() {
         paths: Vec::new(),
     };
     assert_eq!(
-        sftp_bulk_download(State(state), Json(empty_bulk))
+        sftp_bulk_download(State(state), RequestActor(None), Json(empty_bulk))
             .await
             .status(),
         StatusCode::BAD_REQUEST
@@ -877,6 +893,12 @@ proxy:
         )
         .await;
         assert_eq!(csrf.status(), StatusCode::OK);
+        let set_cookie = csrf
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("");
+        assert!(set_cookie.contains("torrus_admin_csrf="));
         let body = axum::body::to_bytes(csrf.into_body(), usize::MAX)
             .await
             .unwrap();
@@ -886,6 +908,10 @@ proxy:
 
         let mut headers = HeaderMap::new();
         headers.insert("x-torrus-csrf", HeaderValue::from_str(token).unwrap());
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_str(&format!("torrus_admin_csrf={token}")).unwrap(),
+        );
         let added = super::super::admin_add_user(
             Extension(admin.clone()),
             Some(Extension(auth_user("alice"))),
@@ -1080,6 +1106,10 @@ proxy:
         let (token, _) = admin.csrf_issue(actor);
         let mut headers = HeaderMap::new();
         headers.insert("x-torrus-csrf", HeaderValue::from_str(&token).unwrap());
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_str(&format!("torrus_admin_csrf={token}")).unwrap(),
+        );
         headers
     }
 
@@ -1970,6 +2000,136 @@ proxy:
             super::super::interrupt_status(crate::session::InterruptResult::Unknown),
             ("unknown", false)
         );
+    }
+
+    #[tokio::test]
+    async fn serve_admin_and_csrf_hardening_enforce_origin_and_cookie() {
+        let (_dir, admin, _state) = fixture();
+        let nonce = Extension(CspNonce("nonce-1".to_string()));
+        assert_eq!(
+            super::super::serve_admin(Extension(admin.clone()), None, nonce.clone())
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            super::super::serve_admin(
+                Extension(admin.clone()),
+                Some(Extension(auth_user("bob"))),
+                nonce.clone()
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            super::super::serve_admin(
+                Extension(admin.clone()),
+                Some(Extension(auth_user("alice"))),
+                nonce
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+
+        let (token, _) = admin.csrf_issue("alice");
+        let mut mismatch_cookie = HeaderMap::new();
+        mismatch_cookie.insert("x-torrus-csrf", HeaderValue::from_str(&token).unwrap());
+        mismatch_cookie.insert(
+            header::COOKIE,
+            HeaderValue::from_static("other=1; torrus_admin_csrf=wrong"),
+        );
+        assert_eq!(
+            super::super::admin_add_user(
+                Extension(admin.clone()),
+                Some(Extension(auth_user("alice"))),
+                mismatch_cookie,
+                Json(json!({"username": "bob"})),
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let mut bad_origin = csrf_headers(&admin, "alice");
+        bad_origin.insert(header::HOST, HeaderValue::from_static("torrus.local"));
+        bad_origin.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://evil.test"),
+        );
+        assert_eq!(
+            super::super::admin_add_user(
+                Extension(admin.clone()),
+                Some(Extension(auth_user("alice"))),
+                bad_origin,
+                Json(json!({"username": "bob"})),
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let mut origin_without_host = csrf_headers(&admin, "alice");
+        origin_without_host.insert(
+            header::REFERER,
+            HeaderValue::from_static("https://evil.test/x"),
+        );
+        assert_eq!(
+            super::super::admin_add_user(
+                Extension(admin.clone()),
+                Some(Extension(auth_user("alice"))),
+                origin_without_host,
+                Json(json!({"username": "bob"})),
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let mut good_origin = csrf_headers(&admin, "alice");
+        good_origin.insert(header::HOST, HeaderValue::from_static("torrus.local:8443"));
+        good_origin.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://torrus.local:8443"),
+        );
+        assert_eq!(
+            super::super::admin_add_user(
+                Extension(admin.clone()),
+                Some(Extension(auth_user("alice"))),
+                good_origin,
+                Json(json!({"username": "bob"})),
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn actor_extractor_and_upload_init_reject_revoked_and_other_owners() {
+        use axum::extract::FromRequestParts as _;
+        let (_dir, admin, state) = fixture();
+        state.sessions.seed_info(session_info("a", "alice", 1, 10));
+        let mut req_parts = Request::builder()
+            .body(Body::empty())
+            .unwrap()
+            .into_parts()
+            .0;
+        req_parts.extensions.insert(auth_user("alice"));
+        req_parts.extensions.insert(admin.clone());
+        let extracted = RequestActor::from_request_parts(&mut req_parts, &state)
+            .await
+            .unwrap();
+        assert_eq!(extracted.as_str(), "alice");
+
+        let _ = admin.policy_mutate("bob", false, None).unwrap();
+        req_parts.extensions.insert(auth_user("bob"));
+        let revoked = RequestActor::from_request_parts(&mut req_parts, &state)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(revoked.status(), StatusCode::FORBIDDEN);
     }
 }
 

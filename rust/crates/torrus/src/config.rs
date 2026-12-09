@@ -171,7 +171,8 @@ impl Config {
             .unwrap_or(cfg.bind_port);
         cfg.open_browser = !env_flag("TORRUS_NO_BROWSER", false);
         cfg.log_file = std::env::var_os("TORRUS_LOG_FILE").map(PathBuf::from);
-        cfg.allow_private_hosts = env_flag("TORRUS_ALLOW_PRIVATE_HOSTS", false);
+        cfg.allow_private_hosts = env_flag("TORRUS_ALLOW_PRIVATE_HOSTS", false)
+            || env_flag("TORRUS_ALLOW_PRIVATE_HOSTS_WITHOUT_LDAP", false);
         cfg.strict_host_keys = std::env::var("TORRUS_SSH_HOST_KEY_POLICY")
             .map(|v| v.trim().eq_ignore_ascii_case("strict"))
             .unwrap_or(false);
@@ -405,6 +406,9 @@ fn env_u64(name: &str, default: u64) -> u64 {
 fn env_usize(name: &str, default: usize) -> usize {
     env_u64(name, default as u64) as usize
 }
+
+#[cfg(test)]
+pub(crate) static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 #[path = "tests/config_tests.rs"]

@@ -35,11 +35,24 @@ const connect = () =>
     socket.once('connect_error', reject)
   })
 
+let cookieHeader = ''
+
 const request = async (path, options = {}) => {
   const response = await fetch(url + path, {
     ...options,
-    headers: { ...headers, ...(options.headers ?? {}) },
+    headers: {
+      ...headers,
+      ...(cookieHeader ? { cookie: cookieHeader } : {}),
+      ...(options.headers ?? {}),
+    },
   })
+  const setCookie = response.headers.get('set-cookie')
+  if (setCookie) {
+    const pair = setCookie.split(';', 1)[0]
+    if (pair.startsWith('torrus_admin_csrf=')) {
+      cookieHeader = pair
+    }
+  }
   const text = await response.text()
   if (!response.ok) {
     throw new Error(`${path} returned ${response.status}: ${text}`)

@@ -279,6 +279,11 @@ const main = async () => {
     body: Buffer.alloc(1),
   })
   assert(badOffset.response.status === 400, `expected invalid offset, got ${badOffset.response.status}`)
+  const nonNumericOffset = await request(`/_upload/${invalidId}?session_id=${session_id}&tab_id=${tab_id}&offset=abc`, {
+    method: 'PUT',
+    body: Buffer.alloc(1),
+  })
+  assert(nonNumericOffset.response.status === 400, `expected non-numeric offset, got ${nonNumericOffset.response.status}`)
   const tooLarge = await request(`/_upload/${invalidId}?session_id=${session_id}&tab_id=${tab_id}&offset=0`, {
     method: 'PUT',
     body: Buffer.alloc(11),
@@ -430,9 +435,21 @@ const main = async () => {
   const bulk = await fetch(`${url}/sftp/bulk-download`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ session_id, tab_id, paths: [dir + '/sub', dir + '/uploaded-' + suffix + '.bin'] }),
+    body: JSON.stringify({
+      session_id,
+      tab_id,
+      paths: [
+        dir + '/sub',
+        dir + '/sub',
+        dir + '/linkdir',
+        dir + '/link.txt',
+        dir + '/hello.txt',
+        dir + '/uploaded-' + suffix + '.bin',
+      ],
+    }),
   })
   assert(bulk.status === 200, `bulk status ${bulk.status}`)
+  assert((bulk.headers.get('cache-control') || '').includes('no-store'), 'bulk missing no-store header')
   const zip = Buffer.from(await bulk.arrayBuffer())
   assert(zip.subarray(0, 2).toString() === 'PK', 'bulk response is not a zip')
   writeFileSync(join(tmpdir(), 'torrus-bulk.zip'), zip)

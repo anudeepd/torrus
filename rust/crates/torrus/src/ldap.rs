@@ -9,7 +9,13 @@ use anyhow::Context as _;
 use crate::config::Config;
 
 /// Paths that must stay reachable without an LDAP session.
-const PUBLIC_PATHS: [&str; 3] = ["/healthz", "/metrics", "/api/v1"];
+const PUBLIC_PATHS: [&str; 5] = [
+    "/healthz",
+    "/favicon.svg",
+    "/favicon.ico",
+    "/apple-touch-icon.png",
+    "/manifest.webmanifest",
+];
 
 /// Load the LDAPGate YAML, apply Torrus defaults, and build the auth state.
 ///

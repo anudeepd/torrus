@@ -140,11 +140,15 @@ fn config_validation_rejects_bad_sources_and_headers() {
 }
 
 #[test]
-fn public_paths_are_exact_or_versioned() {
+fn public_paths_exclude_api_and_metrics_and_strip_spoofed_headers() {
     assert!(is_public("/healthz"));
-    assert!(is_public("/metrics"));
-    assert!(is_public("/api/v1"));
-    assert!(is_public("/api/v1/sessions"));
+    assert!(is_public("/favicon.svg"));
+    assert!(is_public("/favicon.ico"));
+    assert!(is_public("/apple-touch-icon.png"));
+    assert!(is_public("/manifest.webmanifest"));
+    assert!(!is_public("/metrics"));
+    assert!(!is_public("/api/v1"));
+    assert!(!is_public("/api/v1/sessions"));
     assert!(!is_public("/"));
     assert!(!is_public("/api/v2"));
 }

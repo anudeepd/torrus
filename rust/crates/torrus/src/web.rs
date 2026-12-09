@@ -6,6 +6,8 @@ use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use axum::Json;
+use axum::Router;
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Extension, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header};
@@ -13,15 +15,17 @@ use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Json, Router};
 use base64::Engine as _;
 use bytes::Bytes;
+use dashmap::DashMap;
 use futures_util::StreamExt as _;
 use include_dir::{Dir, include_dir};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use socketioxide::extract::{AckSender, Data, SocketRef};
 use socketioxide::layer::SocketIoLayer;
+#[cfg(feature = "ldap")]
+use tokio::task::AbortHandle;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_util::io::ReaderStream;
 use tower_http::catch_panic::CatchPanicLayer;
@@ -37,7 +41,7 @@ use crate::session::SessionInfo;
 use crate::session::{ConnectRequest, SessionKey, SessionManager, parse_key};
 use crate::sftp::{SftpManager, SftpTab, attachment_disposition};
 use crate::upload::UploadStore;
-use crate::util::{as_str, as_u64, random_token, valid_id};
+use crate::util::{as_str, as_u64, owner_matches, random_token, valid_id};
 #[cfg(feature = "ldap")]
 use axum::extract::OriginalUri;
 #[cfg(feature = "ldap")]
@@ -55,6 +59,9 @@ pub struct AppState {
     pub sftp: Arc<SftpManager>,
     pub uploads: Arc<UploadStore>,
     pub rate: Arc<RateLimiter>,
+    pub sockets: Arc<DashMap<String, (String, SocketRef)>>,
+    #[cfg(feature = "ldap")]
+    pub admin_tasks: Arc<DashMap<String, AbortHandle>>,
     #[cfg(feature = "ldap")]
     pub audit: Option<Arc<crate::audit::AuditStore>>,
 }
@@ -72,6 +79,9 @@ impl AppState {
             sftp,
             uploads,
             rate: Arc::new(RateLimiter::new()),
+            sockets: Arc::new(DashMap::new()),
+            #[cfg(feature = "ldap")]
+            admin_tasks: Arc::new(DashMap::new()),
             #[cfg(feature = "ldap")]
             audit: None,
         }
@@ -127,16 +137,7 @@ impl RateLimiter {
 #[derive(Clone)]
 struct CspNonce(String);
 
-pub fn router(state: AppState, io_layer: SocketIoLayer) -> Router {
-    let uploads = Router::new()
-        .route("/init", post(upload_init))
-        .route(
-            "/{id}",
-            get(upload_status).put(upload_put).delete(upload_cancel),
-        )
-        .route("/{id}/complete", post(upload_complete))
-        .layer(DefaultBodyLimit::disable());
-
+pub fn api_router(state: AppState) -> Router {
     let api = Router::new()
         .route("/sessions", get(api_list_sessions).post(api_create_session))
         .route("/events", get(api_events))
@@ -154,6 +155,18 @@ pub fn router(state: AppState, io_layer: SocketIoLayer) -> Router {
         .route("/sessions/{session_id}/{tab_id}/capture", get(api_capture))
         .route("/sessions/{session_id}/{tab_id}/wait", post(api_wait))
         .layer(DefaultBodyLimit::max(16 * 1024 * 1024));
+    Router::new().nest("/api/v1", api).with_state(state)
+}
+
+pub fn router_without_api(state: AppState, io_layer: SocketIoLayer) -> Router {
+    let uploads = Router::new()
+        .route("/init", post(upload_init))
+        .route(
+            "/{id}",
+            get(upload_status).put(upload_put).delete(upload_cancel),
+        )
+        .route("/{id}/complete", post(upload_complete))
+        .layer(DefaultBodyLimit::disable());
 
     #[allow(unused_mut)]
     let mut app = Router::new()
@@ -162,6 +175,8 @@ pub fn router(state: AppState, io_layer: SocketIoLayer) -> Router {
     #[cfg(feature = "ldap")]
     {
         app = app
+            .route("/admin", get(serve_admin))
+            .route("/admin/{*rest}", get(serve_admin))
             .route("/api/admin/csrf", get(admin_csrf))
             .route("/api/admin/policy", get(admin_policy))
             .route("/api/admin/users", get(admin_users).post(admin_add_user))
@@ -193,20 +208,25 @@ pub fn router(state: AppState, io_layer: SocketIoLayer) -> Router {
             get(admin_unavailable).post(admin_unavailable),
         );
     }
-    let app = app
-        .route("/healthz", get(healthz))
+    app.route("/healthz", get(healthz))
         .route("/metrics", get(metrics))
         .route("/sftp/download", get(sftp_download))
         .route("/sftp/bulk-download", post(sftp_bulk_download))
         .nest("/_upload", uploads)
-        .nest("/api/v1", api)
         .fallback(serve_fallback)
-        .with_state(state);
+        .with_state(state)
+        .layer(io_layer)
+}
 
+pub fn finish_router(app: Router) -> Router {
     app.layer(middleware::from_fn(security_headers))
         .layer(CompressionLayer::new())
         .layer(CatchPanicLayer::new())
-        .layer(io_layer)
+}
+
+pub fn router(state: AppState, io_layer: SocketIoLayer) -> Router {
+    let app = router_without_api(state.clone(), io_layer).merge(api_router(state));
+    finish_router(app)
 }
 
 async fn api_config(State(state): State<AppState>, request: Request) -> Response {
@@ -229,6 +249,18 @@ async fn api_config(State(state): State<AppState>, request: Request) -> Response
 }
 
 #[cfg(feature = "ldap")]
+async fn serve_admin(
+    Extension(admin): Extension<AdminState>,
+    user: Option<Extension<AuthUser>>,
+    Extension(nonce): Extension<CspNonce>,
+) -> Response {
+    if let Err(response) = admin_actor(&admin, user.as_ref().map(|Extension(user)| user)) {
+        return response;
+    }
+    index_response(&nonce.0)
+}
+
+#[cfg(feature = "ldap")]
 fn admin_actor(admin: &AdminState, user: Option<&AuthUser>) -> Result<String, Response> {
     let Some(user) = user else {
         return Err(api_error(
@@ -248,17 +280,69 @@ fn admin_actor(admin: &AdminState, user: Option<&AuthUser>) -> Result<String, Re
 }
 
 #[cfg(feature = "ldap")]
+fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    let raw = headers.get(header::COOKIE)?.to_str().ok()?;
+    for part in raw.split(';') {
+        if let Some((key, value)) = part.trim().split_once('=')
+            && key.trim() == name
+        {
+            return Some(value.trim());
+        }
+    }
+    None
+}
+
+#[cfg(feature = "ldap")]
+fn url_authority(value: &str) -> Option<&str> {
+    let rest = value
+        .strip_prefix("https://")
+        .or_else(|| value.strip_prefix("http://"))?;
+    rest.split('/').next().filter(|host| !host.is_empty())
+}
+
+#[cfg(feature = "ldap")]
+fn same_origin_request(headers: &HeaderMap) -> bool {
+    let candidate = headers
+        .get(header::ORIGIN)
+        .or_else(|| headers.get(header::REFERER))
+        .and_then(|value| value.to_str().ok());
+    let Some(candidate) = candidate else {
+        return true;
+    };
+    let Some(host) = headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return false;
+    };
+    url_authority(candidate.trim()).is_some_and(|authority| authority.eq_ignore_ascii_case(host))
+}
+
+#[cfg(feature = "ldap")]
 fn admin_mutation(
     admin: &AdminState,
     user: Option<&AuthUser>,
     headers: &HeaderMap,
 ) -> Result<String, Response> {
     let actor = admin_actor(admin, user)?;
+    if !same_origin_request(headers) {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "csrf_required",
+            "Cross-origin admin request rejected.",
+        ));
+    }
     let token = headers
         .get("x-torrus-csrf")
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default();
-    if !admin.csrf_valid(&actor, token) {
+    let cookie = cookie_value(headers, "torrus_admin_csrf").unwrap_or_default();
+    if token.is_empty()
+        || !admin.csrf_valid(&actor, token)
+        || !constant_time_eq(cookie.as_bytes(), token.as_bytes())
+    {
         return Err(api_error(
             StatusCode::FORBIDDEN,
             "csrf_required",
@@ -319,7 +403,13 @@ async fn admin_policy(
     }
     let mut pending: Vec<String> = admin.disabled_users().into_iter().collect();
     pending.sort();
-    match admin.policy_snapshot() {
+    let snapshot = {
+        let admin = admin.clone();
+        tokio::task::spawn_blocking(move || admin.policy_snapshot())
+            .await
+            .expect("policy snapshot task panicked")
+    };
+    match snapshot {
         Ok(snapshot) => Json(json!({
             "ok": true,
             "fingerprint": snapshot.fingerprint,
@@ -341,7 +431,13 @@ async fn admin_users(
     if let Err(response) = admin_actor(&admin, user.as_ref().map(|Extension(user)| user)) {
         return response;
     }
-    let allowed = match admin.policy_snapshot() {
+    let snapshot = {
+        let admin = admin.clone();
+        tokio::task::spawn_blocking(move || admin.policy_snapshot())
+            .await
+            .expect("policy snapshot task panicked")
+    };
+    let allowed = match snapshot {
         Ok(snapshot) => snapshot.allowed_users,
         Err(PolicyError::Unavailable(_)) => Vec::new(),
         Err(error) => return policy_response(&error),
@@ -620,8 +716,20 @@ async fn admin_add_user(
             "A valid username is required.",
         );
     }
-    let expected = body.get("expected_fingerprint").and_then(Value::as_str);
-    match admin.policy_mutate(username.trim(), true, expected) {
+    let expected = body
+        .get("expected_fingerprint")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let target_user = username.trim().to_string();
+    let result = {
+        let admin = admin.clone();
+        tokio::task::spawn_blocking(move || {
+            admin.policy_mutate(&target_user, true, expected.as_deref())
+        })
+        .await
+        .expect("policy mutate task panicked")
+    };
+    match result {
         Ok(mutation) => policy_success(&admin, &mutation, "allowed"),
         Err(error) => policy_response(&error),
     }
@@ -647,10 +755,23 @@ async fn admin_enable_user(
             "A valid username is required.",
         );
     }
-    let expected = body.get("expected_fingerprint").and_then(Value::as_str);
-    match admin.policy_mutate(username.trim(), true, expected) {
+    let expected = body
+        .get("expected_fingerprint")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let target_user = username.trim().to_string();
+    let result = {
+        let admin = admin.clone();
+        let target_user = target_user.clone();
+        tokio::task::spawn_blocking(move || {
+            admin.policy_mutate(&target_user, true, expected.as_deref())
+        })
+        .await
+        .expect("policy mutate task panicked")
+    };
+    match result {
         Ok(mutation) => {
-            admin.restore_user(username.trim());
+            admin.restore_user(&target_user);
             policy_success(&admin, &mutation, "allowed")
         }
         Err(error) => policy_response(&error),
@@ -706,14 +827,35 @@ async fn admin_disable_user(
             "Administrator accounts cannot be disabled.",
         );
     }
-    let expected = body.get("expected_fingerprint").and_then(Value::as_str);
-    let mutation = match admin.policy_mutate(&username, false, expected) {
+    let expected = body
+        .get("expected_fingerprint")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let mutation = {
+        let admin = admin.clone();
+        let username = username.clone();
+        tokio::task::spawn_blocking(move || {
+            admin.policy_mutate(&username, false, expected.as_deref())
+        })
+        .await
+        .expect("policy mutate task panicked")
+    };
+    let mutation = match mutation {
         Ok(mutation) => mutation,
         Err(error) => return policy_response(&error),
     };
     let revoked = admin.revoke_user(&username);
     let keys = matching_session_keys(&state.sessions.list(), &username);
     let closed = close_user_sessions(&state, &keys).await;
+    let stale_sockets: Vec<SocketRef> = state
+        .sockets
+        .iter()
+        .filter(|entry| entry.value().0.eq_ignore_ascii_case(&username))
+        .map(|entry| entry.value().1.clone())
+        .collect();
+    for socket in stale_sockets {
+        let _ = socket.disconnect();
+    }
     let mut payload = policy_payload(&mutation, "disabled");
     payload["revoked_cookies"] = json!(revoked);
     payload["closed_tabs"] = json!(closed);
@@ -750,10 +892,13 @@ async fn admin_activity(
             .and_then(|value| value.parse::<usize>().ok())
             .unwrap_or(100),
     };
-    let Some(audit) = &state.audit else {
+    let Some(audit) = state.audit.clone() else {
         return Json(json!({"items": [], "observed_at": crate::admin::unix_now()})).into_response();
     };
-    match audit.activity(&filter) {
+    let result = tokio::task::spawn_blocking(move || audit.activity(&filter))
+        .await
+        .expect("audit activity task panicked");
+    match result {
         Ok(items) => Json(json!({
             "items": items,
             "observed_at": crate::admin::unix_now(),
@@ -785,18 +930,23 @@ async fn admin_retention(
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(30)
         .clamp(7, 3650);
-    let eligible = match &state.audit {
-        Some(audit) => match audit.count_older_than(days) {
-            Ok(count) => count,
-            Err(error) => {
-                tracing::warn!(%error, "counting audit retention rows failed");
-                return api_error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "audit_unavailable",
-                    "Audit storage is not available.",
-                );
+    let eligible = match state.audit.clone() {
+        Some(audit) => {
+            let count = tokio::task::spawn_blocking(move || audit.count_older_than(days))
+                .await
+                .expect("audit count task panicked");
+            match count {
+                Ok(count) => count,
+                Err(error) => {
+                    tracing::warn!(%error, "counting audit retention rows failed");
+                    return api_error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "audit_unavailable",
+                        "Audit storage is not available.",
+                    );
+                }
             }
-        },
+        }
         None => 0,
     };
     Json(json!({
@@ -839,18 +989,23 @@ async fn admin_purge(
             "Type PURGE and choose retention between 7 and 3650 days.",
         );
     }
-    let removed = match &state.audit {
-        Some(audit) => match audit.purge_older_than(days) {
-            Ok(removed) => removed,
-            Err(error) => {
-                tracing::warn!(%error, "purging audit retention rows failed");
-                return api_error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "audit_unavailable",
-                    "Audit storage is not available.",
-                );
+    let removed = match state.audit.clone() {
+        Some(audit) => {
+            let purged = tokio::task::spawn_blocking(move || audit.purge_older_than(days))
+                .await
+                .expect("audit purge task panicked");
+            match purged {
+                Ok(removed) => removed,
+                Err(error) => {
+                    tracing::warn!(%error, "purging audit retention rows failed");
+                    return api_error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "audit_unavailable",
+                        "Audit storage is not available.",
+                    );
+                }
             }
-        },
+        }
         None => 0,
     };
     let payload = json!({"ok": true, "removed": removed, "older_than_days": days});
@@ -899,11 +1054,64 @@ async fn metrics(State(state): State<AppState>) -> Response {
     ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], body).into_response()
 }
 
+struct RequestActor(Option<String>);
+
+impl RequestActor {
+    fn as_str(&self) -> &str {
+        self.0.as_deref().unwrap_or("")
+    }
+}
+
+fn actor_from_extensions(extensions: &axum::http::Extensions) -> Result<Option<String>, Response> {
+    #[cfg(feature = "ldap")]
+    {
+        let user = extensions.get::<AuthUser>();
+        let admin = extensions.get::<AdminState>();
+        if let Some(user) = user {
+            if admin.is_some_and(|admin| admin.is_user_revoked(&user.username)) {
+                return Err(api_error(
+                    StatusCode::FORBIDDEN,
+                    "account_disabled",
+                    "Account has been disabled.",
+                ));
+            }
+            return Ok(Some(user.username.clone()));
+        }
+    }
+    #[cfg(not(feature = "ldap"))]
+    let _ = extensions;
+    Ok(None)
+}
+
+impl<S: Send + Sync> axum::extract::FromRequestParts<S> for RequestActor {
+    type Rejection = Response;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        actor_from_extensions(&parts.extensions).map(Self)
+    }
+}
+
+fn sftp_session_owner(state: &AppState, session_id: &str, tab_id: &str) -> Option<String> {
+    let key = match state.sftp.get_checked(tab_id, session_id) {
+        Some(tab) => SessionKey::new(&tab.session_id, &tab.source_tab_id),
+        None => SessionKey::new(session_id, tab_id),
+    };
+    state.sessions.owner(&key)
+}
+
 async fn upload_init(
     State(state): State<AppState>,
     Query(params): Query<HashMap<String, String>>,
     request: Request,
 ) -> Response {
+    let actor = match actor_from_extensions(request.extensions()) {
+        Ok(actor) => actor,
+        Err(response) => return response,
+    };
+    let actor_name = actor.as_deref().unwrap_or("");
     let bytes = match axum::body::to_bytes(request.into_body(), 64 * 1024).await {
         Ok(bytes) => bytes,
         Err(_) => return api_error(StatusCode::BAD_REQUEST, "invalid_request", "Invalid JSON."),
@@ -912,7 +1120,21 @@ async fn upload_init(
         Ok(value) => value,
         Err(_) => return api_error(StatusCode::BAD_REQUEST, "invalid_request", "Invalid JSON."),
     };
-    state.uploads.init(Query(params), Json(value)).await
+    let session_id = params.get("session_id").map(String::as_str).unwrap_or("");
+    let tab_id = params.get("tab_id").map(String::as_str).unwrap_or("");
+    if let Some(session_owner) = sftp_session_owner(&state, session_id, tab_id)
+        && !owner_matches(&session_owner, actor_name)
+    {
+        return api_error(
+            StatusCode::FORBIDDEN,
+            "session_owner_mismatch",
+            "Not session owner.",
+        );
+    }
+    state
+        .uploads
+        .init(actor_name, Query(params), Json(value))
+        .await
 }
 
 fn sse_json_event<T: serde::Serialize>(name: &'static str, data: T) -> Event {
@@ -936,30 +1158,39 @@ fn sse_event(
 
 async fn upload_status(
     State(state): State<AppState>,
+    actor: RequestActor,
     Path(id): Path<String>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    state.uploads.status(Path(id), Query(params)).await
+    state
+        .uploads
+        .status(actor.as_str(), Path(id), Query(params))
+        .await
 }
 
 async fn upload_put(
     State(state): State<AppState>,
+    actor: RequestActor,
     Path(id): Path<String>,
     Query(params): Query<HashMap<String, String>>,
     body: Body,
 ) -> Response {
-    state.uploads.put(Path(id), Query(params), body).await
+    state
+        .uploads
+        .put(actor.as_str(), Path(id), Query(params), body)
+        .await
 }
 
 #[allow(unused_variables)]
 async fn upload_complete(
     State(state): State<AppState>,
+    actor: RequestActor,
     Path(id): Path<String>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
     let (download, _audit) = state
         .uploads
-        .complete(Path(id.clone()), Query(params.clone()))
+        .complete(actor.as_str(), Path(id.clone()), Query(params.clone()))
         .await;
     #[cfg(feature = "ldap")]
     if download.status() == StatusCode::OK {
@@ -982,10 +1213,14 @@ async fn upload_complete(
 
 async fn upload_cancel(
     State(state): State<AppState>,
+    actor: RequestActor,
     Path(id): Path<String>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    state.uploads.cancel(Path(id), Query(params)).await
+    state
+        .uploads
+        .cancel(actor.as_str(), Path(id), Query(params))
+        .await
 }
 
 #[cfg(feature = "ldap")]
@@ -1024,6 +1259,7 @@ fn audit_sftp(
 #[allow(unused_variables)]
 async fn sftp_download(
     State(state): State<AppState>,
+    actor: RequestActor,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
     let session_id = params.get("session_id").cloned().unwrap_or_default();
@@ -1043,6 +1279,17 @@ async fn sftp_download(
             "Session is not available.",
         );
     };
+    if let Some(owner) = state
+        .sessions
+        .owner(&SessionKey::new(&tab.session_id, &tab.source_tab_id))
+        && !owner_matches(&owner, actor.as_str())
+    {
+        return api_error(
+            StatusCode::FORBIDDEN,
+            "session_owner_mismatch",
+            "Session is not available.",
+        );
+    }
     let (file, size, name) = match state.sftp.stream_download(&tab_id, &path).await {
         Ok(value) => value,
         Err(err) => return sftp_http_error(err),
@@ -1080,6 +1327,7 @@ struct BulkRequest {
 
 async fn sftp_bulk_download(
     State(state): State<AppState>,
+    actor: RequestActor,
     Json(body): Json<BulkRequest>,
 ) -> Response {
     if !valid_id(&body.session_id)
@@ -1092,10 +1340,17 @@ async fn sftp_bulk_download(
             "Request parameters are invalid.",
         );
     }
-    if state
-        .sftp
-        .get_checked(&body.tab_id, &body.session_id)
-        .is_none()
+    let Some(tab) = state.sftp.get_checked(&body.tab_id, &body.session_id) else {
+        return api_error(
+            StatusCode::FORBIDDEN,
+            "session_owner_mismatch",
+            "Session is not available.",
+        );
+    };
+    if let Some(owner) = state
+        .sessions
+        .owner(&SessionKey::new(&tab.session_id, &tab.source_tab_id))
+        && !owner_matches(&owner, actor.as_str())
     {
         return api_error(
             StatusCode::FORBIDDEN,
@@ -1124,6 +1379,7 @@ async fn sftp_bulk_download(
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/zip")
+        .header(header::CACHE_CONTROL, "no-store")
         .header(
             header::CONTENT_DISPOSITION,
             format!("attachment; filename=\"{name}\""),
@@ -1613,8 +1869,43 @@ async fn forward_admin_events_to_socket(
     forward_admin_events(events, |event| socket.emit("admin:event", event).is_ok()).await;
 }
 
+fn socket_actor(socket: &SocketRef) -> Result<String, ()> {
+    #[cfg(feature = "ldap")]
+    {
+        let user = socket.req_parts().extensions.get::<AuthUser>();
+        let admin = socket.req_parts().extensions.get::<AdminState>();
+        if let Some(user) = user {
+            if admin.is_some_and(|admin| admin.is_user_revoked(&user.username)) {
+                let _ = socket.clone().disconnect();
+                return Err(());
+            }
+            return Ok(user.username.clone());
+        }
+    }
+    #[cfg(not(feature = "ldap"))]
+    let _ = socket;
+    Ok(String::new())
+}
+
+fn socket_owns_session(state: &AppState, socket: &SocketRef, key: &SessionKey) -> bool {
+    let Ok(actor) = socket_actor(socket) else {
+        return false;
+    };
+    state
+        .sessions
+        .owner(key)
+        .is_none_or(|owner| owner_matches(&owner, &actor))
+}
+
 pub fn on_connect(socket: SocketRef, state: AppState) {
     let sid = socket.id.to_string();
+    let Ok(actor) = socket_actor(&socket) else {
+        tracing::info!(sid, "rejected disabled user socket");
+        return;
+    };
+    state
+        .sockets
+        .insert(sid.clone(), (actor.to_ascii_lowercase(), socket.clone()));
     tracing::info!(sid, "client connected");
 
     socket.on("session:register", {
@@ -1625,6 +1916,13 @@ pub fn on_connect(socket: SocketRef, state: AppState) {
             let Some(key) = parse_key(session_id, tab_id) else {
                 return;
             };
+            if !socket_owns_session(&state, &socket, &key) {
+                let _ = socket.emit(
+                    "session:restored",
+                    &json!({"tab_id": tab_id, "status": "dead"}),
+                );
+                return;
+            }
             let resume = data.get("resume").and_then(|resume| {
                 let stream = as_str(resume.get("stream"), "");
                 if stream.is_empty() {
@@ -1690,17 +1988,16 @@ pub fn on_connect(socket: SocketRef, state: AppState) {
                 emit_ssh_error(&socket, tab_id, &SshFailure::session_limit());
                 return;
             }
+            let Ok(owner) = socket_actor(&socket) else {
+                emit_ssh_error(
+                    &socket,
+                    tab_id,
+                    &SshFailure::new("account_disabled", "Account has been disabled."),
+                );
+                return;
+            };
             let cols = as_u64(data.get("cols"), 220).min(1000) as u32;
             let rows = as_u64(data.get("rows"), 50).min(1000) as u32;
-            #[cfg(feature = "ldap")]
-            let owner = socket
-                .req_parts()
-                .extensions
-                .get::<ldapgate::AuthUser>()
-                .map(|user| user.username.clone())
-                .unwrap_or_default();
-            #[cfg(not(feature = "ldap"))]
-            let owner = String::new();
             let request = crate::session::ConnectRequest {
                 key: key.clone(),
                 host: host.clone(),
@@ -1731,12 +2028,15 @@ pub fn on_connect(socket: SocketRef, state: AppState) {
 
     socket.on("ssh:input", {
         let state = state.clone();
-        async move |_socket: SocketRef, Data::<Value>(data)| {
+        async move |socket: SocketRef, Data::<Value>(data)| {
             let session_id = as_str(data.get("session_id"), "");
             let tab_id = as_str(data.get("tab_id"), "");
             let Some(key) = parse_key(session_id, tab_id) else {
                 return;
             };
+            if !socket_owns_session(&state, &socket, &key) {
+                return;
+            }
             let bytes = match data.get("data") {
                 Some(Value::String(value)) => Bytes::from(value.clone()),
                 Some(Value::Array(values)) => {
@@ -1761,10 +2061,12 @@ pub fn on_connect(socket: SocketRef, state: AppState) {
 
     socket.on("ssh:interrupt", {
         let state = state.clone();
-        async move |_socket: SocketRef, Data::<Value>(data)| {
+        async move |socket: SocketRef, Data::<Value>(data)| {
             let session_id = as_str(data.get("session_id"), "");
             let tab_id = as_str(data.get("tab_id"), "");
-            if let Some(key) = parse_key(session_id, tab_id) {
+            if let Some(key) = parse_key(session_id, tab_id)
+                && socket_owns_session(&state, &socket, &key)
+            {
                 state.sessions.interrupt(&key).await;
             }
         }
@@ -1772,12 +2074,15 @@ pub fn on_connect(socket: SocketRef, state: AppState) {
 
     socket.on("terminal:resize", {
         let state = state.clone();
-        async move |_socket: SocketRef, Data::<Value>(data)| {
+        async move |socket: SocketRef, Data::<Value>(data)| {
             let session_id = as_str(data.get("session_id"), "");
             let tab_id = as_str(data.get("tab_id"), "");
             let Some(key) = parse_key(session_id, tab_id) else {
                 return;
             };
+            if !socket_owns_session(&state, &socket, &key) {
+                return;
+            }
             let cols = as_u64(data.get("cols"), 80).min(1000) as u32;
             let rows = as_u64(data.get("rows"), 24).min(1000) as u32;
             state.sessions.resize(&key, cols, rows).await;
@@ -1786,10 +2091,12 @@ pub fn on_connect(socket: SocketRef, state: AppState) {
 
     socket.on("ssh:disconnect", {
         let state = state.clone();
-        async move |_socket: SocketRef, Data::<Value>(data)| {
+        async move |socket: SocketRef, Data::<Value>(data)| {
             let session_id = as_str(data.get("session_id"), "");
             let tab_id = as_str(data.get("tab_id"), "");
-            if let Some(key) = parse_key(session_id, tab_id) {
+            if let Some(key) = parse_key(session_id, tab_id)
+                && socket_owns_session(&state, &socket, &key)
+            {
                 state.sessions.close_session(&key, "Disconnected.").await;
             }
         }
@@ -1807,6 +2114,15 @@ pub fn on_connect(socket: SocketRef, state: AppState) {
             };
             if !valid_id(source_tab_id) {
                 emit_ssh_error(&socket, new_tab_id, &SshFailure::invalid_request());
+                return;
+            }
+            let source_key = SessionKey::new(session_id, source_tab_id);
+            if !socket_owns_session(&state, &socket, &source_key) {
+                emit_ssh_error(
+                    &socket,
+                    new_tab_id,
+                    &SshFailure::new("session_owner_mismatch", "Session is not available."),
+                );
                 return;
             }
             let cols = as_u64(data.get("cols"), 220).min(1000) as u32;
@@ -1849,6 +2165,13 @@ pub fn on_connect(socket: SocketRef, state: AppState) {
                 );
                 return;
             }
+            let Ok(actor) = socket_actor(&socket) else {
+                let _ = socket.emit(
+                    "sftp:open:result",
+                    &json!({"tab_id": tab_id, "ok": false, "code": "account_disabled"}),
+                );
+                return;
+            };
             let source_key = SessionKey::new(session_id, source_tab_id);
             let Some(session) = state.sessions.get(&source_key) else {
                 let _ = socket.emit(
@@ -1857,6 +2180,13 @@ pub fn on_connect(socket: SocketRef, state: AppState) {
                 );
                 return;
             };
+            if !owner_matches(&session.owner, &actor) {
+                let _ = socket.emit(
+                    "sftp:open:result",
+                    &json!({"tab_id": tab_id, "ok": false, "code": "PERMISSION_DENIED"}),
+                );
+                return;
+            }
             if let Err(err) = state.sftp.open(&session, tab_id, source_tab_id).await {
                 let _ = socket.emit(
                     "sftp:open:result",
@@ -2104,10 +2434,32 @@ pub fn on_connect(socket: SocketRef, state: AppState) {
             if !valid_id(session_id) || !valid_id(tab_id) || !valid_id(request_id) {
                 return;
             }
+            let Ok(actor) = socket_actor(&socket) else {
+                emit_sftp_error(
+                    &socket,
+                    tab_id,
+                    &SftpError::new("PERMISSION_DENIED", "Account has been disabled."),
+                    Some("mkdir"),
+                );
+                return;
+            };
             let Some(_tab) = state.sftp.get_checked(tab_id, session_id) else {
                 emit_sftp_error(&socket, tab_id, &SftpError::connection_closed(), Some("mkdir"));
                 return;
             };
+            if state
+                .sessions
+                .owner(&SessionKey::new(&_tab.session_id, &_tab.source_tab_id))
+                .is_some_and(|owner| !owner_matches(&owner, &actor))
+            {
+                emit_sftp_error(
+                    &socket,
+                    tab_id,
+                    &SftpError::new("PERMISSION_DENIED", "Not session owner."),
+                    Some("mkdir"),
+                );
+                return;
+            }
             let paths: Vec<String> = match data.get("paths") {
                 Some(Value::Array(values)) if !values.is_empty() => values
                     .iter()
@@ -2264,7 +2616,12 @@ pub fn on_connect(socket: SocketRef, state: AppState) {
             let tab_id = as_str(data.get("tab_id"), "");
             if valid_id(session_id)
                 && valid_id(tab_id)
-                && state.sftp.get_checked(tab_id, session_id).is_some()
+                && let Ok(actor) = socket_actor(&socket)
+                && let Some(tab) = state.sftp.get_checked(tab_id, session_id)
+                && state
+                    .sessions
+                    .owner(&SessionKey::new(&tab.session_id, &tab.source_tab_id))
+                    .is_none_or(|owner| owner_matches(&owner, &actor))
             {
                 state.sftp.close_tab(tab_id).await;
             }
@@ -2272,8 +2629,9 @@ pub fn on_connect(socket: SocketRef, state: AppState) {
         }
     });
 
-    socket.on(
-        "admin:subscribe",
+    socket.on("admin:subscribe", {
+        #[cfg(feature = "ldap")]
+        let state = state.clone();
         async move |_socket: SocketRef, ack: AckSender| {
             #[cfg(feature = "ldap")]
             {
@@ -2284,19 +2642,38 @@ pub fn on_connect(socket: SocketRef, state: AppState) {
                 {
                     let events = admin.subscribe();
                     let _ = ack.send(&json!({"ok": true}));
-                    tokio::spawn(forward_admin_events_to_socket(_socket, events));
+                    let handle =
+                        tokio::spawn(forward_admin_events_to_socket(_socket.clone(), events))
+                            .abort_handle();
+                    if let Some(previous) = state.admin_tasks.insert(_socket.id.to_string(), handle)
+                    {
+                        previous.abort();
+                    }
                     return;
                 }
             }
             let _ = ack.send(&json!({"ok": false, "code": "admin_required"}));
-        },
-    );
-    socket.on("admin:unsubscribe", async move |ack: AckSender| {
-        let _ = ack.send(&json!({"ok": true}));
+        }
+    });
+    socket.on("admin:unsubscribe", {
+        #[cfg(feature = "ldap")]
+        let state = state.clone();
+        async move |_socket: SocketRef, ack: AckSender| {
+            #[cfg(feature = "ldap")]
+            if let Some((_, handle)) = state.admin_tasks.remove(&_socket.id.to_string()) {
+                handle.abort();
+            }
+            let _ = ack.send(&json!({"ok": true}));
+        }
     });
 
     socket.on_disconnect(async move |socket: SocketRef| {
         let sid = socket.id.to_string();
+        state.sockets.remove(&sid);
+        #[cfg(feature = "ldap")]
+        if let Some((_, handle)) = state.admin_tasks.remove(&sid) {
+            handle.abort();
+        }
         state.sessions.unmap_sid(&sid);
         tracing::info!(sid, "client disconnected");
     });
@@ -2313,13 +2690,34 @@ fn require_tab(
     if !valid_id(session_id) || !valid_id(tab_id) {
         return None;
     }
-    match state.sftp.get_checked(tab_id, session_id) {
-        Some(tab) => Some((session_id.to_string(), tab_id.to_string(), tab)),
-        None => {
-            emit_sftp_error(socket, tab_id, &SftpError::connection_closed(), operation);
-            None
-        }
+    let Ok(actor) = socket_actor(socket) else {
+        emit_sftp_error(
+            socket,
+            tab_id,
+            &SftpError::new("PERMISSION_DENIED", "Account has been disabled."),
+            operation,
+        );
+        return None;
+    };
+    let Some(tab) = state.sftp.get_checked(tab_id, session_id) else {
+        emit_sftp_error(socket, tab_id, &SftpError::connection_closed(), operation);
+        return None;
+    };
+    let source_key = SessionKey::new(&tab.session_id, &tab.source_tab_id);
+    if state
+        .sessions
+        .owner(&source_key)
+        .is_some_and(|owner| !owner_matches(&owner, &actor))
+    {
+        emit_sftp_error(
+            socket,
+            tab_id,
+            &SftpError::new("PERMISSION_DENIED", "Not session owner."),
+            operation,
+        );
+        return None;
     }
+    Some((session_id.to_string(), tab_id.to_string(), tab))
 }
 
 fn emit_ssh_error(socket: &SocketRef, tab_id: &str, failure: &SshFailure) {

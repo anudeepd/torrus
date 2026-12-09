@@ -4,11 +4,15 @@ use crate::hostkeys::HostKeyStore;
 use std::sync::Arc;
 
 fn manager() -> (Arc<SessionManager>, tempfile::TempDir) {
+    manager_with_private(false)
+}
+
+fn manager_with_private(allow_private_hosts: bool) -> (Arc<SessionManager>, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let config = Config {
         known_hosts: dir.path().join("known_hosts"),
         sessions_file: dir.path().join("sessions.json"),
-        allow_private_hosts: false,
+        allow_private_hosts,
         connect_timeout: std::time::Duration::from_secs(1),
         max_sessions: 2,
         max_sessions_per_sid: 2,
@@ -88,8 +92,15 @@ async fn connect_api_rejects_bad_targets() {
         .err()
         .unwrap();
     assert_eq!(private.code, "private_host_blocked");
-    let unreachable = manager
-        .connect_api(request("unreachable", "1.1.1.1"))
+
+    let (private_manager, _private_dir) = manager_with_private(true);
+    let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_port = closed_listener.local_addr().unwrap().port();
+    drop(closed_listener);
+    let mut refused_req = request("unreachable", "127.0.0.1");
+    refused_req.port = closed_port;
+    let unreachable = private_manager
+        .connect_api(refused_req)
         .await
         .err()
         .unwrap();
@@ -119,6 +130,7 @@ fn descriptor(host: &str) -> PersistedSession {
         cols: 80,
         rows: 24,
         capture: false,
+        owner: "ldap-alice".to_string(),
     }
 }
 
@@ -128,6 +140,7 @@ async fn persisted_sessions_are_written_and_removed() {
     manager.persist_add(descriptor("example.test")).await;
     let text = std::fs::read_to_string(dir.path().join("sessions.json")).unwrap();
     assert!(text.contains("persisted"));
+    assert!(text.contains("ldap-alice"));
     manager
         .persist_remove(&SessionKey::new("persisted", "tab"))
         .await;
@@ -148,6 +161,7 @@ async fn shutdown_keeps_persisted_sessions() {
         .await;
     let text = std::fs::read_to_string(dir.path().join("sessions.json")).unwrap();
     assert!(text.contains("persisted"));
+    assert!(text.contains("ldap-alice"));
 }
 
 #[tokio::test]
@@ -178,7 +192,7 @@ async fn shutdown_rejects_new_connections() {
     let (manager, _dir) = manager();
     manager.shutdown().await;
     let error = manager
-        .connect_api(request("after-shutdown", "1.1.1.1"))
+        .connect_api(request("after-shutdown", "127.0.0.1"))
         .await
         .err()
         .unwrap();
@@ -221,7 +235,7 @@ async fn capacity_is_reported_when_no_permits_remain() {
     let store = Arc::new(HostKeyStore::new(config.known_hosts.clone(), false));
     let manager = SessionManager::new(config, store);
     let error = manager
-        .connect_api(request("capacity", "1.1.1.1"))
+        .connect_api(request("capacity", "127.0.0.1"))
         .await
         .err()
         .unwrap();
@@ -231,18 +245,17 @@ async fn capacity_is_reported_when_no_permits_remain() {
 #[tokio::test]
 async fn duplicate_pending_connections_are_rejected() {
     let (manager, _dir) = manager();
-    let first = {
-        let manager = manager.clone();
-        tokio::spawn(async move { manager.connect_api(request("pending", "1.1.1.1")).await })
-    };
-    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    let second = manager
-        .connect_api(request("pending", "1.1.1.1"))
-        .await
-        .err()
-        .unwrap();
-    assert_eq!(second.code, "connect_in_progress");
-    let _ = first.await;
+    let req = request("pending", "127.0.0.1");
+    {
+        manager.pending.lock().insert(req.key.clone());
+        let _guard = PendingGuard {
+            pending: &manager.pending,
+            key: req.key.clone(),
+        };
+        let second = manager.connect_api(req.clone()).await.err().unwrap();
+        assert_eq!(second.code, "connect_in_progress");
+    }
+    assert!(!manager.pending.lock().contains(&req.key));
 }
 
 #[tokio::test]

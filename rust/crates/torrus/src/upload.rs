@@ -102,6 +102,7 @@ pub struct UploadSession {
     pub id: String,
     pub remote_session_id: String,
     pub tab_id: String,
+    pub owner: String,
     pub resolved: String,
     pub size: u64,
     pub directory: String,
@@ -187,6 +188,7 @@ impl UploadStore {
 
     pub(crate) async fn init(
         &self,
+        owner: &str,
         Query(params): Query<std::collections::HashMap<String, String>>,
         Json(body): Json<Value>,
     ) -> Response {
@@ -268,6 +270,7 @@ impl UploadStore {
             id: upload_id.clone(),
             remote_session_id: session_id,
             tab_id,
+            owner: owner.to_string(),
             resolved: resolved.clone(),
             size: body.size,
             directory,
@@ -295,10 +298,11 @@ impl UploadStore {
 
     pub(crate) async fn status(
         &self,
+        owner: &str,
         Path(id): Path<String>,
         Query(params): Query<std::collections::HashMap<String, String>>,
     ) -> Response {
-        let Some(session) = self.lookup(&id, &params) else {
+        let Some(session) = self.lookup(&id, &params, owner) else {
             return error(
                 StatusCode::NOT_FOUND,
                 "upload_not_found",
@@ -311,11 +315,12 @@ impl UploadStore {
 
     pub(crate) async fn put(
         &self,
+        owner: &str,
         Path(id): Path<String>,
         Query(params): Query<std::collections::HashMap<String, String>>,
         body: Body,
     ) -> Response {
-        let Some(session) = self.lookup(&id, &params) else {
+        let Some(session) = self.lookup(&id, &params, owner) else {
             return error(
                 StatusCode::NOT_FOUND,
                 "upload_not_found",
@@ -329,10 +334,19 @@ impl UploadStore {
                 "Upload session is closing.",
             );
         }
-        let offset: u64 = params
-            .get("offset")
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(0);
+        let offset: u64 = match params.get("offset") {
+            None => 0,
+            Some(raw) => match raw.parse::<u64>() {
+                Ok(value) => value,
+                Err(_) => {
+                    return error(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_offset",
+                        "offset is not valid",
+                    );
+                }
+            },
+        };
         if offset > session.size {
             return error(
                 StatusCode::BAD_REQUEST,
@@ -363,6 +377,13 @@ impl UploadStore {
                 );
             }
             let mut guard = session.file.lock().await;
+            if session.closing.load(Ordering::Acquire) {
+                return error(
+                    StatusCode::CONFLICT,
+                    "upload_closing",
+                    "Upload session is closing.",
+                );
+            }
             let Some(file) = guard.as_mut() else {
                 return error(
                     StatusCode::CONFLICT,
@@ -383,6 +404,13 @@ impl UploadStore {
             written += chunk.len() as u64;
         }
 
+        if session.closing.load(Ordering::Acquire) {
+            return error(
+                StatusCode::CONFLICT,
+                "upload_closing",
+                "Upload session is closing.",
+            );
+        }
         let mut ranges = session.ranges.lock().await;
         ranges.add(offset, offset + written);
         let total = ranges.total();
@@ -408,10 +436,11 @@ impl UploadStore {
 
     pub(crate) async fn complete(
         &self,
+        owner: &str,
         Path(id): Path<String>,
         Query(params): Query<std::collections::HashMap<String, String>>,
     ) -> (Response, Option<(String, String, u64)>) {
-        let Some(session) = self.lookup(&id, &params) else {
+        let Some(session) = self.lookup(&id, &params, owner) else {
             return (
                 error(
                     StatusCode::NOT_FOUND,
@@ -422,6 +451,16 @@ impl UploadStore {
             );
         };
         let mut guard = session.file.lock().await;
+        if session.closing.swap(true, Ordering::AcqRel) {
+            return (
+                error(
+                    StatusCode::CONFLICT,
+                    "upload_closing",
+                    "Upload session is closing.",
+                ),
+                None,
+            );
+        }
         let Some(mut file) = guard.take() else {
             return (
                 error(
@@ -432,20 +471,6 @@ impl UploadStore {
                 None,
             );
         };
-        // Give a concurrent cancel a scheduling point after the file is
-        // claimed; it either wins the file or marks the session closing.
-        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-        if session.closing.swap(true, Ordering::AcqRel) {
-            *guard = Some(file);
-            return (
-                error(
-                    StatusCode::CONFLICT,
-                    "upload_closing",
-                    "Upload session is closing.",
-                ),
-                None,
-            );
-        }
         let ranges = session.ranges.lock().await.clone();
         if !ranges.covers(session.size) {
             *guard = Some(file);
@@ -492,6 +517,7 @@ impl UploadStore {
 
     pub(crate) async fn cancel(
         &self,
+        owner: &str,
         Path(id): Path<String>,
         Query(params): Query<std::collections::HashMap<String, String>>,
     ) -> Response {
@@ -502,7 +528,7 @@ impl UploadStore {
                 "Upload session not found.",
             );
         };
-        if !params_match(&session, &params) {
+        if !params_match(&session, &params) || !crate::util::owner_matches(&session.owner, owner) {
             self.sessions.insert(id, session);
             return error(
                 StatusCode::FORBIDDEN,
@@ -518,9 +544,10 @@ impl UploadStore {
         &self,
         id: &str,
         params: &std::collections::HashMap<String, String>,
+        owner: &str,
     ) -> Option<Arc<UploadSession>> {
         let session = self.sessions.get(id).map(|entry| entry.clone())?;
-        if params_match(&session, params) {
+        if params_match(&session, params) && crate::util::owner_matches(&session.owner, owner) {
             Some(session)
         } else {
             None
@@ -652,7 +679,7 @@ fn params_match(
 
 fn sanitize_filename(raw: &str) -> String {
     let name = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
-    if name.is_empty() || name == "." || name == ".." {
+    if name.is_empty() || name == "." || name == ".." || name.chars().any(char::is_control) {
         return String::new();
     }
     name.to_string()

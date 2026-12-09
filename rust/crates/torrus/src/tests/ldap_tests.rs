@@ -27,7 +27,13 @@ fn augment_adds_torrus_defaults_without_duplicates() {
     augment_ldap_config(&mut config);
     assert_eq!(
         config.proxy.static_paths,
-        vec!["/healthz", "/metrics", "/api/v1"]
+        vec![
+            "/healthz",
+            "/favicon.svg",
+            "/favicon.ico",
+            "/apple-touch-icon.png",
+            "/manifest.webmanifest",
+        ]
     );
     assert_eq!(config.proxy.session_cookie_name, "torrus_session");
     assert_eq!(config.proxy.app_name, "Torrus");
@@ -38,13 +44,19 @@ fn augment_preserves_custom_values() {
     let mut config = ldapgate::Config::from_yaml(LDAP_YAML).unwrap();
     config.proxy.app_name = "Custom".to_string();
     config.proxy.session_cookie_name = "custom_session".to_string();
-    config.proxy.static_paths = vec!["/healthz".to_string(), "/metrics".to_string()];
+    config.proxy.static_paths = vec!["/healthz".to_string(), "/favicon.svg".to_string()];
     augment_ldap_config(&mut config);
     assert_eq!(config.proxy.app_name, "Custom");
     assert_eq!(config.proxy.session_cookie_name, "custom_session");
     assert_eq!(
         config.proxy.static_paths,
-        vec!["/healthz", "/metrics", "/api/v1"]
+        vec![
+            "/healthz",
+            "/favicon.svg",
+            "/favicon.ico",
+            "/apple-touch-icon.png",
+            "/manifest.webmanifest",
+        ]
     );
 }
 
@@ -132,4 +144,91 @@ async fn middleware_serves_public_paths_and_requires_auth() {
     assert_eq!(authorized.status(), StatusCode::OK);
     let body = to_bytes(authorized.into_body(), usize::MAX).await.unwrap();
     assert_eq!(&body[..], b"protected");
+}
+
+#[tokio::test]
+async fn api_v1_allows_bearer_auth_and_metrics_require_ldap_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config {
+        known_hosts: dir.path().join("known_hosts"),
+        sessions_file: dir.path().join("sessions.json"),
+        api_token: Some("test-token".to_string()),
+        ..Config::default()
+    };
+    let config = std::sync::Arc::new(config);
+    let store = std::sync::Arc::new(crate::hostkeys::HostKeyStore::new(
+        config.known_hosts.clone(),
+        false,
+    ));
+    let sftp = crate::sftp::SftpManager::new(config.clone());
+    let sessions = crate::session::SessionManager::new(config.clone(), store);
+    sessions.set_sftp_manager(&sftp);
+    let uploads = crate::upload::UploadStore::new(config.clone(), sftp.clone());
+    let state = crate::web::AppState::new(config.clone(), sessions, sftp, uploads);
+    let (io_layer, _io) = socketioxide::SocketIo::new_layer();
+
+    let mut ldap = ldapgate::Config::from_yaml(LDAP_YAML).unwrap();
+    augment_ldap_config(&mut ldap);
+    let directory =
+        std::sync::Arc::new(ldapgate::StaticDirectory::new().with_user("alice", "secret"));
+    let auth = ldapgate::AuthState::new(ldap, directory).unwrap();
+    let admin = crate::admin::AdminState::new(&config, Some(auth.clone()));
+
+    let app = crate::web::router_without_api(state.clone(), io_layer)
+        .layer(axum::Extension(admin))
+        .layer(axum::middleware::from_fn_with_state(
+            auth,
+            ldapgate::middleware,
+        ))
+        .merge(crate::web::api_router(state));
+    let app = crate::web::finish_router(app);
+
+    let health = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/healthz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(health.status(), StatusCode::OK);
+
+    let metrics_anon = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .header(header::ACCEPT, "text/html")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(metrics_anon.status().is_redirection());
+
+    let api_anon = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/sessions")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(api_anon.status(), StatusCode::UNAUTHORIZED);
+
+    let api_ok = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/sessions")
+                .header(header::AUTHORIZATION, "Bearer test-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(api_ok.status(), StatusCode::OK);
 }

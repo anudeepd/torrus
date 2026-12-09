@@ -1,6 +1,18 @@
 use super::*;
 
 #[test]
+fn trim_updates_retained_byte_count() {
+    let mut ring = OutputRing::new(5);
+    ring.append(Bytes::from_static(b"abcd"));
+    ring.append(Bytes::from_static(b"efgh"));
+    assert_eq!(ring.retained, 5);
+    assert_eq!(ring.start_offset(), 3);
+    ring.append(Bytes::from_static(b"ijk"));
+    assert_eq!(ring.retained, 5);
+    assert_eq!(ring.start_offset(), 6);
+}
+
+#[test]
 fn ring_bounds_memory_and_tracks_offsets() {
     let mut ring = OutputRing::new(8);
     ring.append(Bytes::from_static(b"abcd"));

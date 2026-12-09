@@ -138,6 +138,12 @@ fn csrf_tokens_are_bound_to_the_actor() {
     let (other, _) = admin.csrf_issue("bob");
     assert!(admin.csrf_valid("bob", &other));
     assert!(!admin.csrf_valid("alice", &other));
+
+    for index in 0..MAX_CSRF_TOKENS {
+        let _ = admin.csrf_issue(&format!("user-{index}"));
+    }
+    let count = admin.inner.csrf.lock().unwrap().len();
+    assert_eq!(count, MAX_CSRF_TOKENS);
 }
 
 #[test]

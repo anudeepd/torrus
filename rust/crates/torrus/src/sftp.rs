@@ -393,6 +393,7 @@ impl SftpManager {
         let _guard = tab.op_lock.lock().await;
         let mut files: Vec<ZipItem> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
+        let mut visited_dirs: HashSet<String> = HashSet::new();
         for raw in paths {
             let resolved = tab.resolve(raw);
             let canonical = tab
@@ -406,6 +407,9 @@ impl SftpManager {
                 .await
                 .map_err(sftp_path_error(&canonical))?;
             if metadata.is_dir() {
+                if !visited_dirs.insert(canonical.clone()) {
+                    continue;
+                }
                 let top = basename(&canonical);
                 walk_directory(
                     &tab,
@@ -413,6 +417,7 @@ impl SftpManager {
                     &top,
                     &mut files,
                     &mut seen,
+                    &mut visited_dirs,
                     self.config.bulk_zip_max,
                 )
                 .await?;
@@ -786,6 +791,7 @@ async fn walk_directory(
     arc_root: &str,
     files: &mut Vec<ZipItem>,
     seen: &mut HashSet<String>,
+    visited_dirs: &mut HashSet<String>,
     limit: u64,
 ) -> Result<(), SftpError> {
     let mut stack = vec![(root.to_string(), arc_root.to_string())];
@@ -801,11 +807,24 @@ async fn walk_directory(
             if is_staging_name(&name) {
                 continue;
             }
-            let path = join(&dir, &name);
+            let raw_path = join(&dir, &name);
             let arcname = format!("{arc}/{name}");
-            let metadata = entry.metadata();
+            let link_meta = entry.metadata();
+            let (path, metadata) = if link_meta.is_symlink() {
+                let Ok(canonical) = tab.client.canonicalize(&raw_path).await else {
+                    continue;
+                };
+                let Ok(target_meta) = tab.client.metadata(&canonical).await else {
+                    continue;
+                };
+                (canonical, target_meta)
+            } else {
+                (raw_path, link_meta)
+            };
             if metadata.is_dir() {
-                stack.push((path, arcname));
+                if visited_dirs.insert(path.clone()) {
+                    stack.push((path, arcname));
+                }
                 continue;
             }
             if !seen.insert(path.clone()) {

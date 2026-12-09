@@ -52,6 +52,8 @@ fn filenames_cannot_escape_their_directory() {
     assert_eq!(sanitize_filename(""), "");
     assert_eq!(sanitize_filename("."), "");
     assert_eq!(sanitize_filename("a\\b.txt"), "b.txt");
+    assert_eq!(sanitize_filename("bad\0name.txt"), "");
+    assert_eq!(sanitize_filename("bad\nname.txt"), "");
 }
 
 fn store(max_sessions: usize) -> (Arc<UploadStore>, Arc<Config>) {
@@ -69,7 +71,7 @@ fn store(max_sessions: usize) -> (Arc<UploadStore>, Arc<Config>) {
 async fn init_rejects_invalid_requests() {
     let (uploads, _config) = store(2);
     let response = uploads
-        .init(Query(std::collections::HashMap::new()), Json(json!({})))
+        .init("", Query(std::collections::HashMap::new()), Json(json!({})))
         .await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 
@@ -77,7 +79,7 @@ async fn init_rejects_invalid_requests() {
     invalid_tab.insert("session_id".to_string(), "abc".to_string());
     invalid_tab.insert("tab_id".to_string(), "bad!".to_string());
     let response = uploads
-        .init(Query(invalid_tab), Json(json!({"filename": "a.txt"})))
+        .init("", Query(invalid_tab), Json(json!({"filename": "a.txt"})))
         .await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 
@@ -85,11 +87,12 @@ async fn init_rejects_invalid_requests() {
     params.insert("session_id".to_string(), "abc".to_string());
     params.insert("tab_id".to_string(), "api".to_string());
     let response = uploads
-        .init(Query(params.clone()), Json(json!({"filename": 1})))
+        .init("", Query(params.clone()), Json(json!({"filename": 1})))
         .await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let response = uploads
         .init(
+            "",
             Query(params.clone()),
             Json(json!({"filename": "..", "size": 1, "dir": "/"})),
         )
@@ -97,6 +100,7 @@ async fn init_rejects_invalid_requests() {
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let response = uploads
         .init(
+            "",
             Query(params.clone()),
             Json(json!({"filename": "a.txt", "size": 11, "dir": "/"})),
         )
@@ -104,6 +108,7 @@ async fn init_rejects_invalid_requests() {
     assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
     let response = uploads
         .init(
+            "",
             Query(params),
             Json(json!({"filename": "a.txt", "size": 1, "dir": "/"})),
         )
@@ -116,6 +121,7 @@ async fn init_rejects_invalid_requests() {
     params.insert("tab_id".to_string(), "api".to_string());
     let response = zero
         .init(
+            "",
             Query(params),
             Json(json!({"filename": "a.txt", "size": 1, "dir": "/"})),
         )
@@ -130,23 +136,23 @@ async fn missing_uploads_return_not_found() {
     let query = Query(std::collections::HashMap::new());
     assert_eq!(
         uploads
-            .status(Path(id.clone()), query.clone())
+            .status("", Path(id.clone()), query.clone())
             .await
             .status(),
         StatusCode::NOT_FOUND
     );
     assert_eq!(
         uploads
-            .put(Path(id.clone()), query.clone(), Body::empty())
+            .put("", Path(id.clone()), query.clone(), Body::empty())
             .await
             .status(),
         StatusCode::NOT_FOUND
     );
-    let (complete, audit) = uploads.complete(Path(id.clone()), query.clone()).await;
+    let (complete, audit) = uploads.complete("", Path(id.clone()), query.clone()).await;
     assert_eq!(complete.status(), StatusCode::NOT_FOUND);
     assert!(audit.is_none());
     assert_eq!(
-        uploads.cancel(Path(id), query).await.status(),
+        uploads.cancel("", Path(id), query).await.status(),
         StatusCode::NOT_FOUND
     );
     assert_eq!(uploads.sweep().await, 0);

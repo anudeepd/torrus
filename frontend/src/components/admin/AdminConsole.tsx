@@ -281,7 +281,7 @@ export default function AdminConsole({ onClose }: { onClose?: () => void }) {
           <Shield aria-hidden="true" className="mx-auto mb-3 size-6 text-brand-400" />
           <h1 id="admin-auth-title" className="text-balance text-base font-semibold">Admin access required</h1>
           <p className="mt-2 text-pretty text-sm text-slate-400">{error.message}</p>
-          <a className="transition-colors mt-5 inline-flex rounded-md bg-brand-700 px-3 py-2 text-xs font-medium text-white hover:bg-brand-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-500" href={`/_auth/login?next=${encodeURIComponent('/admin')}`}>Authenticate</a>
+          <a className="transition-colors mt-5 inline-flex rounded-md bg-brand-700 px-3 py-2 text-xs font-medium text-white hover:bg-brand-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-500" href={`/_auth/login?redirect=${encodeURIComponent('/admin')}`}>Authenticate</a>
         </section>
       </div>
     )

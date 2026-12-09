@@ -18,6 +18,7 @@ use crate::config::Config;
 
 const CSRF_TTL: Duration = Duration::from_secs(3600);
 const BACKUP_RETENTION: usize = 5;
+const MAX_CSRF_TOKENS: usize = 4096;
 
 #[derive(Clone)]
 pub struct AdminState {
@@ -217,7 +218,16 @@ impl AdminState {
         let token = crate::util::random_token(32);
         let expires = Instant::now() + CSRF_TTL;
         if let Ok(mut tokens) = self.inner.csrf.lock() {
-            tokens.retain(|_, (_, expiry)| *expiry > Instant::now());
+            let now = Instant::now();
+            tokens.retain(|_, (_, expiry)| *expiry > now);
+            while tokens.len() >= MAX_CSRF_TOKENS {
+                let oldest = tokens
+                    .iter()
+                    .min_by_key(|(_, (_, expiry))| *expiry)
+                    .map(|(key, _)| key.clone())
+                    .expect("non-empty token map has minimum expiry");
+                tokens.remove(&oldest);
+            }
             tokens.insert(token.clone(), (actor.to_ascii_lowercase(), expires));
         }
         (token, CSRF_TTL.as_secs())
@@ -287,6 +297,17 @@ impl AdminState {
             .lock()
             .map(|users| users.clone())
             .unwrap_or_default()
+    }
+
+    pub fn is_user_revoked(&self, username: &str) -> bool {
+        let folded = username.trim().to_ascii_lowercase();
+        !folded.is_empty()
+            && self
+                .inner
+                .disabled
+                .lock()
+                .map(|users| users.contains(&folded))
+                .unwrap_or(false)
     }
 
     fn policy_path(&self) -> Result<&Path, PolicyError> {

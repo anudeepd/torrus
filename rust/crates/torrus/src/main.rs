@@ -24,6 +24,44 @@ struct Cli {
 enum Command {
     /// Start the web terminal server.
     Serve(ServeArgs),
+    /// Inspect or purge persistent audit records. Requires the `ldap` feature.
+    Audit(AuditCommandArgs),
+}
+
+#[derive(Debug, Parser)]
+struct AuditCommandArgs {
+    #[command(subcommand)]
+    action: Option<AuditSubcommand>,
+    #[command(flatten)]
+    show: AuditShowArgs,
+}
+
+#[derive(Debug, Subcommand)]
+enum AuditSubcommand {
+    /// Print stored audit events.
+    Show(AuditShowArgs),
+    /// Delete audit events older than the retention window.
+    Purge(AuditPurgeArgs),
+}
+
+#[derive(Debug, Parser)]
+struct AuditShowArgs {
+    /// LDAP username to filter by.
+    #[arg(long)]
+    user: Option<String>,
+    /// ISO date/time lower bound.
+    #[arg(long)]
+    since: Option<String>,
+    /// Maximum number of events to return.
+    #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u64).range(1..=10_000))]
+    limit: u64,
+}
+
+#[derive(Debug, Parser)]
+struct AuditPurgeArgs {
+    /// Delete events older than this many days.
+    #[arg(long, default_value_t = 90, value_parser = clap::value_parser!(u64).range(1..))]
+    older_than: u64,
 }
 
 #[derive(Debug, Parser)]
@@ -71,7 +109,49 @@ async fn main() -> anyhow::Result<()> {
             let _log_guard = init_logging(log_file.as_deref())?;
             torrus::run(config).await
         }
+        Command::Audit(args) => run_audit(args, &mut std::io::stdout()),
     }
+}
+
+#[cfg(feature = "ldap")]
+fn run_audit(args: AuditCommandArgs, out: &mut impl std::io::Write) -> anyhow::Result<()> {
+    let audit = torrus::audit::AuditStore::open(None)?;
+    match args.action {
+        None => print_audit(&audit, args.show, out),
+        Some(AuditSubcommand::Show(show)) => print_audit(&audit, show, out),
+        Some(AuditSubcommand::Purge(purge)) => {
+            let removed = audit.purge_older_than(purge.older_than)?;
+            writeln!(out, "Purged {removed} audit events")?;
+            Ok(())
+        }
+    }
+}
+
+#[cfg(feature = "ldap")]
+fn print_audit(
+    audit: &torrus::audit::AuditStore,
+    show: AuditShowArgs,
+    out: &mut impl std::io::Write,
+) -> anyhow::Result<()> {
+    let items = audit.activity(&torrus::audit::AuditFilter {
+        username: show.user,
+        since: show.since,
+        limit: show.limit as usize,
+        ..Default::default()
+    })?;
+    for item in items {
+        let occurred = item["occurred_at"].as_str().unwrap_or("");
+        let owner = item["ldap_username"].as_str().unwrap_or("");
+        let kind = item["kind"].as_str().unwrap_or("");
+        let input = item["input"].as_str().unwrap_or("");
+        writeln!(out, "{occurred} {owner} kind={kind} {input}")?;
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "ldap"))]
+fn run_audit(_args: AuditCommandArgs, _out: &mut impl std::io::Write) -> anyhow::Result<()> {
+    anyhow::bail!("Audit commands require the ldap feature. Rebuild with --features ldap.")
 }
 
 fn apply_serve_args(config: &mut Config, args: ServeArgs) -> anyhow::Result<()> {

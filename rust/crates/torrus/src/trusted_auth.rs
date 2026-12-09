@@ -55,20 +55,17 @@ pub async fn middleware(
     mut request: Request,
     next: Next,
 ) -> Response {
-    if is_public(request.uri().path()) {
-        return next.run(request).await;
-    }
-    let peer = request
+    let trusted = request
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
-        .map(|info| info.0);
-    let trusted = peer.is_some_and(|peer| {
-        state
-            .networks
-            .iter()
-            .any(|network| network.contains(&peer.ip()))
-    });
-    let username = if trusted {
+        .map(|info| info.0)
+        .is_some_and(|peer| {
+            state
+                .networks
+                .iter()
+                .any(|network| network.contains(&peer.ip()))
+        });
+    let forwarded_user = if trusted {
         request
             .headers()
             .get(&state.header)
@@ -80,7 +77,10 @@ pub async fn middleware(
         None
     };
     request.headers_mut().remove(&state.header);
-    match username {
+    if is_public(request.uri().path()) {
+        return next.run(request).await;
+    }
+    match forwarded_user {
         Some(username) => {
             request.extensions_mut().insert(AuthUser {
                 username,
@@ -100,7 +100,14 @@ pub async fn middleware(
 }
 
 fn is_public(path: &str) -> bool {
-    path == "/healthz" || path == "/metrics" || path == "/api/v1" || path.starts_with("/api/v1/")
+    matches!(
+        path,
+        "/healthz"
+            | "/favicon.svg"
+            | "/favicon.ico"
+            | "/apple-touch-icon.png"
+            | "/manifest.webmanifest"
+    )
 }
 
 fn valid_username(value: &str) -> bool {

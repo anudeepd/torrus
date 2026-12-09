@@ -84,3 +84,71 @@ fn logging_reports_parent_creation_failures() {
     std::fs::write(&parent, b"file").unwrap();
     assert!(init_logging(Some(&parent.join("torrus.log"))).is_err());
 }
+
+#[cfg(feature = "ldap")]
+#[test]
+fn audit_subcommands_query_and_purge() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("audit.db");
+    let old = std::env::var_os("TORRUS_AUDIT_DB");
+    unsafe { std::env::set_var("TORRUS_AUDIT_DB", &db) };
+    {
+        let store = torrus::audit::AuditStore::open(None).unwrap();
+        store.observe_input(
+            torrus::audit::TerminalMeta {
+                owner: "alice",
+                session_id: "s",
+                tab_id: "t",
+                host: "db01",
+                port: 22,
+                username: "tester",
+            },
+            b"ls\r",
+            false,
+        );
+    }
+    let show_cli = Cli::parse_from(["torrus", "audit", "--user", "alice", "--limit", "10"]);
+    let Command::Audit(args) = show_cli.command else {
+        panic!("expected audit command");
+    };
+    let mut buf = Vec::new();
+    run_audit(args, &mut buf).unwrap();
+    assert!(String::from_utf8_lossy(&buf).contains("alice"));
+
+    let sub_cli = Cli::parse_from(["torrus", "audit", "show"]);
+    let Command::Audit(args) = sub_cli.command else {
+        panic!("expected audit command");
+    };
+    let mut buf = Vec::new();
+    run_audit(args, &mut buf).unwrap();
+    assert!(String::from_utf8_lossy(&buf).contains("ls"));
+
+    let purge_cli = Cli::parse_from(["torrus", "audit", "purge", "--older-than", "7"]);
+    let Command::Audit(args) = purge_cli.command else {
+        panic!("expected audit command");
+    };
+    let mut buf = Vec::new();
+    run_audit(args, &mut buf).unwrap();
+    assert!(String::from_utf8_lossy(&buf).contains("Purged 0 audit events"));
+
+    match old {
+        Some(value) => unsafe { std::env::set_var("TORRUS_AUDIT_DB", value) },
+        None => unsafe { std::env::remove_var("TORRUS_AUDIT_DB") },
+    }
+}
+
+#[cfg(not(feature = "ldap"))]
+#[test]
+fn audit_subcommand_reports_missing_ldap_feature() {
+    let cli = Cli::parse_from(["torrus", "audit"]);
+    let Command::Audit(args) = cli.command else {
+        panic!("expected audit command");
+    };
+    let mut buf = Vec::new();
+    let error = run_audit(args, &mut buf).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("Audit commands require the ldap feature")
+    );
+}

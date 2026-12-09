@@ -37,8 +37,7 @@ impl OutputRing {
 
     /// Oldest byte offset still retained.
     pub fn start_offset(&self) -> u64 {
-        self.len
-            .saturating_sub(self.chunks.iter().map(|c| c.len() as u64).sum::<u64>())
+        self.len.saturating_sub(self.retained)
     }
 
     pub fn append(&mut self, data: Bytes) {
@@ -52,19 +51,19 @@ impl OutputRing {
     }
 
     fn trim(&mut self) {
-        let mut retained: u64 = self.chunks.iter().map(|c| c.len() as u64).sum();
-        while retained > self.capacity as u64 {
-            let excess = retained - self.capacity as u64;
+        while self.retained > self.capacity as u64 {
+            let excess = self.retained - self.capacity as u64;
             let front = self
                 .chunks
                 .front_mut()
                 .expect("retained bytes always have a chunk");
             if front.len() as u64 <= excess {
-                retained -= front.len() as u64;
+                self.retained -= front.len() as u64;
                 self.chunks.pop_front();
             } else {
                 let drop = excess as usize;
                 *front = front.slice(drop..);
+                self.retained -= drop as u64;
                 break;
             }
         }

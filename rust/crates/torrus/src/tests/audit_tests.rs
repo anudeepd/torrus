@@ -277,11 +277,11 @@ fn poisoned_locks_are_ignored() {
     assert!(audit.purge_older_than(7).is_err());
 }
 
-static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 #[test]
 fn default_path_uses_the_environment_override() {
-    let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let _guard = crate::config::TEST_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("override.db");
     let old = std::env::var_os("TORRUS_AUDIT_DB");

@@ -99,7 +99,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         }
     });
 
-    let app = web::router(state, io_layer);
+    let app = web::router_without_api(state.clone(), io_layer);
     #[cfg(feature = "ldap")]
     let app = app.layer(axum::Extension(admin_state));
     #[cfg(feature = "ldap")]
@@ -119,6 +119,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         )),
         None => app,
     };
+    let app = web::finish_router(app.merge(web::api_router(state)));
     let addr = SocketAddr::new(config.bind_host, config.bind_port);
     let handle = axum_server::Handle::new();
 

@@ -147,3 +147,13 @@ fn private_ranges_are_blocked() {
         assert!(!is_non_public_ip(ip.parse().unwrap()), "{ip}");
     }
 }
+
+#[test]
+fn owner_matches_enforces_exact_ownership() {
+    assert!(owner_matches("", ""));
+    assert!(owner_matches("", "  "));
+    assert!(!owner_matches("alice", ""));
+    assert!(!owner_matches("", "alice"));
+    assert!(owner_matches("Alice", "alice"));
+    assert!(!owner_matches("alice", "bob"));
+}

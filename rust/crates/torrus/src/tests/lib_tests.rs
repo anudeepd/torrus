@@ -1,7 +1,4 @@
 use super::*;
-use std::sync::Mutex;
-
-static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 #[tokio::test]
 async fn partial_tls_configuration_is_rejected() {
@@ -12,9 +9,15 @@ async fn partial_tls_configuration_is_rejected() {
     assert!(run(config).await.is_err());
 }
 
+#[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn invalid_tls_files_report_context() {
+    let _guard = crate::config::TEST_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     let dir = tempfile::tempdir().unwrap();
+    let old_audit = std::env::var_os("TORRUS_AUDIT_DB");
+    unsafe { std::env::set_var("TORRUS_AUDIT_DB", dir.path().join("audit.db")) };
     let config = Config {
         bind_host: "127.0.0.1".parse().unwrap(),
         bind_port: 0,
@@ -24,6 +27,10 @@ async fn invalid_tls_files_report_context() {
         ..Config::default()
     };
     let error = run(config).await.unwrap_err();
+    match old_audit {
+        Some(value) => unsafe { std::env::set_var("TORRUS_AUDIT_DB", value) },
+        None => unsafe { std::env::remove_var("TORRUS_AUDIT_DB") },
+    }
     assert!(error.to_string().contains("loading TLS certificate"));
 }
 
@@ -39,7 +46,9 @@ async fn open_browser_handles_success_and_spawn_failure() {
     }
     let empty = tempfile::tempdir().unwrap();
     {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let _guard = crate::config::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let old = std::env::var_os("PATH");
         unsafe { std::env::set_var("PATH", dir.path()) };
         open_browser("http://127.0.0.1:1");
@@ -50,7 +59,9 @@ async fn open_browser_handles_success_and_spawn_failure() {
     }
     tokio::time::sleep(Duration::from_millis(100)).await;
     {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let _guard = crate::config::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let old = std::env::var_os("PATH");
         unsafe { std::env::set_var("PATH", empty.path()) };
         open_browser("http://127.0.0.1:1");
@@ -81,7 +92,9 @@ proxy:
 #[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn ldap_and_trusted_startup_layers_are_built() {
-    let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let _guard = crate::config::TEST_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let audit_path = dir.path().join("audit.db");
     let known_hosts = dir.path().join("known_hosts");
@@ -130,28 +143,30 @@ async fn ldap_and_trusted_startup_layers_are_built() {
 }
 
 const TEST_TLS_CERT: &str = r#"-----BEGIN CERTIFICATE-----
-MIIBXDCCAQKgAwIBAgIUOzQl3Kidlz69FhnT7PSavJb6Oc0wCgYIKoZIzj0EAwIw
-FDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI2MTIwNzEyMTk0N1oXDTI2MTIwOTEy
-MTk0N1owFDESMBAGA1UEAwwJbG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZIzj0D
-AQcDQgAEPcOa1WhtBWU4uTPmnSrhVlzrSgv0uxeTgxQlqLSe5DJgGE/iqee3ZrES
-bmfKnnUS6jaLQLnH/dPYwl1M0+zkHqMyMDAwHQYDVR0OBBYEFEAFisfc4Q1/9ygt
-c94x9aF/w43pMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSAAwRQIgHRbF
-UwpwvJHcAOun9UeXLXuvXXDbcY/H9HU/CHFCHOgCIQCKfTZLYbboBNg86qBQUmhs
-FSHAzyfw0goHXFumrjphyw==
+MIIBeDCCAR6gAwIBAgIUdGfpmIftIGDQOpI2z/Pj2tT0UKowCgYIKoZIzj0EAwIw
+FDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI2MTIwOTA1NTA1NVoXDTM2MTIwNjA1
+NTA1NVowFDESMBAGA1UEAwwJbG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZIzj0D
+AQcDQgAEF1KZ2R7pyCG2SXkT3WKCW+DkU8+qabH8+nCBTwr0D5c5X60JhmEDggk9
+FEoyF0lJM3p2KNPKsSntdlnC2sDMwqNOMEwwHQYDVR0OBBYEFHb0o/+xqqYx8qNR
+7tSzV3cxfGcZMA8GA1UdEwEB/wQFMAMBAf8wGgYDVR0RBBMwEYIJbG9jYWxob3N0
+hwR/AAABMAoGCCqGSM49BAMCA0gAMEUCIQDVv2Hp3LBbDAlGKTJuRBiMVhU/w60q
+Z6ArBOdACE3qDwIgTw/Jn5R+uHhqqiQnO9iamYv7tj2h2nt53jbUXYufDGo=
 -----END CERTIFICATE-----
 "#;
 
 const TEST_TLS_KEY: &str = r#"-----BEGIN PRIVATE KEY-----
-MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgEhIEeVsF+lcRkBgn
-jcBLu00x8/swJITWCR65kxamBu2hRANCAAQ9w5rVaG0FZTi5M+adKuFWXOtKC/S7
-F5ODFCWotJ7kMmAYT+Kp57dmsRJuZ8qedRLqNotAucf909jCXUzT7OQe
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgrqtYgC20FEPW0W+D
+y9JWi7AVPwYIX5CZTi6WsXyjiTahRANCAAQXUpnZHunIIbZJeRPdYoJb4ORTz6pp
+sfz6cIFPCvQPlzlfrQmGYQOCCT0USjIXSUkzenYo08qxKe12WcLawMzC
 -----END PRIVATE KEY-----
 "#;
 
 #[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn ldap_startup_without_trusted_proxies() {
-    let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let _guard = crate::config::TEST_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let audit_path = dir.path().join("audit.db");
     let old_audit = std::env::var_os("TORRUS_AUDIT_DB");
@@ -179,7 +194,9 @@ async fn ldap_startup_without_trusted_proxies() {
 #[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn startup_opens_browser_and_serves_tls() {
-    let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let _guard = crate::config::TEST_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let bin = dir.path().join("bin");
     std::fs::create_dir(&bin).unwrap();
