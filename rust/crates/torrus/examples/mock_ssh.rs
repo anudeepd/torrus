@@ -350,7 +350,7 @@ enum HandleKind {
 impl SftpSession {
     fn new(root: PathBuf) -> Self {
         Self {
-            root,
+            root: std::fs::canonicalize(&root).unwrap_or(root),
             handles: HashMap::new(),
             counter: 0,
             failed_staging_rename: false,
@@ -501,9 +501,14 @@ impl russh_sftp::server::Handler for SftpSession {
             return Err(StatusCode::Failure);
         }
         let resolved = self.resolve(&path)?;
+        let real = match tokio::fs::canonicalize(&resolved).await {
+            Ok(target) if target.starts_with(&self.root) => target,
+            Ok(_) => return Err(StatusCode::PermissionDenied),
+            Err(_) => resolved,
+        };
         Ok(Name {
             id,
-            files: vec![File::dummy(resolved.to_string_lossy().into_owned())],
+            files: vec![File::dummy(real.to_string_lossy().into_owned())],
         })
     }
 

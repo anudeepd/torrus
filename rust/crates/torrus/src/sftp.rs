@@ -811,12 +811,10 @@ async fn walk_directory(
             let arcname = format!("{arc}/{name}");
             let link_meta = entry.metadata();
             let (path, metadata) = if link_meta.is_symlink() {
-                let Ok(canonical) = tab.client.canonicalize(&raw_path).await else {
+                let Ok(target_meta) = tab.client.metadata(&raw_path).await else {
                     continue;
                 };
-                let Ok(target_meta) = tab.client.metadata(&canonical).await else {
-                    continue;
-                };
+                let canonical = tab.client.canonicalize(&raw_path).await.unwrap_or(raw_path);
                 (canonical, target_meta)
             } else {
                 (raw_path, link_meta)
