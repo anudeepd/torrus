@@ -4,7 +4,7 @@
 //! container images keep working. CLI flags for the same values are applied on
 //! top by the binary CLI layer.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, ToSocketAddrs as _};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -129,7 +129,8 @@ impl Default for Config {
                 .ok()
                 .filter(|value| !value.is_empty()),
             capture_sessions: env_flag("TORRUS_CAPTURE", false),
-            ldap_config: std::env::var_os("TORRUS_LDAP_CONFIG").map(PathBuf::from),
+            ldap_config: std::env::var_os("TORRUS_LDAP_CONFIG")
+                .map(|raw| expand_home(PathBuf::from(raw))),
             ldap_enabled: false,
             ldap_idle_timeout: 0,
             admin_users: std::env::var("TORRUS_ADMIN_USERS")
@@ -164,26 +165,27 @@ impl Config {
         let mut cfg = Self::default();
         cfg.bind_host = std::env::var("TORRUS_HOST")
             .ok()
-            .and_then(|v| v.parse().ok())
+            .and_then(|v| resolve_bind_host(&v))
             .unwrap_or(cfg.bind_host);
         cfg.bind_port = env_u64("TORRUS_PORT", cfg.bind_port as u64)
             .try_into()
             .unwrap_or(cfg.bind_port);
         cfg.open_browser = !env_flag("TORRUS_NO_BROWSER", false);
-        cfg.log_file = std::env::var_os("TORRUS_LOG_FILE").map(PathBuf::from);
+        cfg.log_file =
+            std::env::var_os("TORRUS_LOG_FILE").map(|raw| expand_home(PathBuf::from(raw)));
         cfg.allow_private_hosts = env_flag("TORRUS_ALLOW_PRIVATE_HOSTS", false)
             || env_flag("TORRUS_ALLOW_PRIVATE_HOSTS_WITHOUT_LDAP", false);
         cfg.strict_host_keys = std::env::var("TORRUS_SSH_HOST_KEY_POLICY")
             .map(|v| v.trim().eq_ignore_ascii_case("strict"))
             .unwrap_or(false);
         cfg.known_hosts = std::env::var_os("TORRUS_SSH_KNOWN_HOSTS")
-            .map(PathBuf::from)
+            .map(|raw| expand_home(PathBuf::from(raw)))
             .unwrap_or_else(|| cfg.known_hosts.clone());
         cfg.sessions_file = std::env::var_os("TORRUS_SESSIONS_FILE")
-            .map(PathBuf::from)
+            .map(|raw| expand_home(PathBuf::from(raw)))
             .unwrap_or_else(|| cfg.sessions_file.clone());
         cfg.ssh_config = std::env::var_os("TORRUS_SSH_CONFIG")
-            .map(PathBuf::from)
+            .map(|raw| expand_home(PathBuf::from(raw)))
             .unwrap_or_else(|| cfg.ssh_config.clone());
         if std::env::var("TORRUS_TMUX")
             .map(|v| v.trim().eq_ignore_ascii_case("off"))
@@ -331,6 +333,25 @@ fn default_identity_files() -> Vec<PathBuf> {
         .into_iter()
         .map(|name| ssh.join(name))
         .collect()
+}
+
+pub fn resolve_bind_host(raw: &str) -> Option<IpAddr> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return Some(ip);
+    }
+    (trimmed, 0)
+        .to_socket_addrs()
+        .ok()
+        .and_then(|mut addrs| addrs.next())
+        .map(|addr| addr.ip())
+}
+
+pub fn expand_home(path: PathBuf) -> PathBuf {
+    path.expand_home()
 }
 
 trait ExpandHome {

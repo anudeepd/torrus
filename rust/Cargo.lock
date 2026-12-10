@@ -1902,8 +1902,8 @@ dependencies = [
 
 [[package]]
 name = "ldapgate"
-version = "0.1.1"
-source = "git+https://github.com/anudeepd/ldapgate?tag=rust-v0.1.1#4977c9b5403f58df268afd56a83a8a2330d0e694"
+version = "0.1.2"
+source = "git+https://github.com/anudeepd/ldapgate?tag=rust-v0.1.2#a83d552c69928e9a39bfc6138b060c63687cc34a"
 dependencies = [
  "async-trait",
  "axum",
@@ -3406,7 +3406,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.4",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",

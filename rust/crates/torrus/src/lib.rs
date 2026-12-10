@@ -113,10 +113,12 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
     };
     #[cfg(feature = "ldap")]
     let app = match ldap_auth {
-        Some(auth) => app.layer(axum::middleware::from_fn_with_state(
-            auth,
-            ldapgate::middleware,
-        )),
+        Some(auth) => app
+            .layer(axum::middleware::from_fn_with_state(
+                auth,
+                ldapgate::middleware,
+            ))
+            .layer(axum::middleware::from_fn(web::normalize_permissions_policy)),
         None => app,
     };
     let app = web::finish_router(app.merge(web::api_router(state)));

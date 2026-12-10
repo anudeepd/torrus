@@ -100,7 +100,14 @@ impl AdminState {
     pub fn new(config: &Config, auth: Option<ldapgate::AuthState>) -> Self {
         let (events, _) = broadcast::channel(256);
         let disabled_path = config.ldap_config.as_deref().map(sidecar_path);
-        let disabled = load_disabled(disabled_path.as_deref());
+        let mut disabled = load_disabled(disabled_path.as_deref());
+        if let Some(policy_path) = config.ldap_config.as_deref() {
+            reconcile_disabled(
+                policy_path,
+                &mut disabled,
+                disabled_path.as_deref().expect("sidecar path"),
+            );
+        }
         Self {
             inner: Arc::new(Inner {
                 policy_path: config.ldap_config.clone(),
@@ -339,6 +346,25 @@ fn save_disabled(path: &Path, users: &HashSet<String>) -> std::io::Result<()> {
     list.sort();
     let json = serde_json::to_vec(&list).map_err(std::io::Error::other)?;
     write_temp_and_rename(path, &json)
+}
+
+fn reconcile_disabled(policy_path: &Path, disabled: &mut HashSet<String>, sidecar: &Path) {
+    if disabled.is_empty() {
+        return;
+    }
+    let Ok((_, document)) = read_policy(policy_path) else {
+        return;
+    };
+    let Ok(allowed) = allowed_users(&document) else {
+        return;
+    };
+    let before = disabled.len();
+    for user in allowed {
+        disabled.remove(&user.to_ascii_lowercase());
+    }
+    if disabled.len() != before {
+        let _ = save_disabled(sidecar, disabled);
+    }
 }
 
 fn read_policy(path: &Path) -> Result<(Vec<u8>, serde_norway::Value), PolicyError> {

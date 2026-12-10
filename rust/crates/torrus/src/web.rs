@@ -51,6 +51,7 @@ static ASSETS: Dir<'static> = include_dir!("$CARGO_MANIFEST_DIR/../../static");
 
 const APP_SHELL_CACHE_CONTROL: &str = "no-cache, must-revalidate";
 const HASHED_ASSET_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
+pub const PERMISSIONS_POLICY: &str = "camera=(), microphone=(), geolocation=()";
 
 #[derive(Clone)]
 pub struct AppState {
@@ -1243,6 +1244,9 @@ fn audit_sftp(
     let Some(session) = state.sessions.get(&key) else {
         return;
     };
+    if session.owner.is_empty() {
+        return;
+    }
     audit.record_sftp(
         crate::audit::TerminalMeta {
             owner: &session.owner,
@@ -1815,6 +1819,9 @@ async fn security_headers(mut request: Request, next: Next) -> Response {
     headers
         .entry(HeaderName::from_static("referrer-policy"))
         .or_insert(HeaderValue::from_static("same-origin"));
+    headers
+        .entry(HeaderName::from_static("permissions-policy"))
+        .or_insert(HeaderValue::from_static(PERMISSIONS_POLICY));
     if path.starts_with("/api/admin/") {
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
         headers.insert(header::VARY, HeaderValue::from_static("Cookie"));
@@ -1824,6 +1831,16 @@ async fn security_headers(mut request: Request, next: Next) -> Response {
             .entry(header::CACHE_CONTROL)
             .or_insert(HeaderValue::from_static(HASHED_ASSET_CACHE_CONTROL));
     }
+    response
+}
+
+#[cfg(feature = "ldap")]
+pub async fn normalize_permissions_policy(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    response.headers_mut().insert(
+        HeaderName::from_static("permissions-policy"),
+        HeaderValue::from_static(PERMISSIONS_POLICY),
+    );
     response
 }
 
@@ -1849,6 +1866,9 @@ fn audit_input(state: &AppState, key: &SessionKey, bytes: &[u8], sensitive: bool
     let Some(session) = state.sessions.get(key) else {
         return;
     };
+    if session.owner.is_empty() {
+        return;
+    }
     audit.observe_input(
         crate::audit::TerminalMeta {
             owner: &session.owner,
@@ -2372,7 +2392,7 @@ pub fn on_connect(socket: SocketRef, state: AppState) {
             match state.sftp.rename(&tab_id, old_path, new_path).await {
                 Ok((old_path, new_path)) => {
                     #[cfg(feature = "ldap")]
-                    audit_sftp(&state, &_tab.session_id, &_tab.source_tab_id, "rename", &old_path, 0, &new_path);
+                    audit_sftp(&state, &_tab.session_id, &_tab.source_tab_id, "rename", &old_path, 0, &format!("-> {new_path}"));
                     let _ = socket.emit(
                         "sftp:rename:result",
                         &json!({"tab_id": tab_id, "ok": true, "old_path": old_path, "new_path": new_path}),
@@ -2498,7 +2518,7 @@ pub fn on_connect(socket: SocketRef, state: AppState) {
             match state.sftp.chmod(&tab_id, as_str(data.get("path"), ""), mode as u32).await {
                 Ok(path) => {
                     #[cfg(feature = "ldap")]
-                    audit_sftp(&state, &_tab.session_id, &_tab.source_tab_id, "chmod", &path, 0, &format!("mode={mode:o}"));
+                    audit_sftp(&state, &_tab.session_id, &_tab.source_tab_id, "chmod", &path, 0, &format!("mode={mode:04o}"));
                     let _ = socket.emit(
                         "sftp:chmod:result",
                         &json!({"tab_id": tab_id, "ok": true, "path": path, "mode": mode}),

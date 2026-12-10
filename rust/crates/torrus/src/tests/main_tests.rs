@@ -25,9 +25,11 @@ fn args() -> ServeArgs {
 fn serve_args_apply_overrides() {
     let mut config = Config::default();
     let mut args = args();
-    args.host = Some("127.0.0.2".parse().unwrap());
+    args.host = Some("127.0.0.2".to_string());
     args.port = Some(1234);
     args.no_browser = true;
+    args.log_file = Some(std::path::PathBuf::from("~/torrus.log"));
+    args.ldap_config = Some(std::path::PathBuf::from("~/ldap.yaml"));
     args.trusted_auth_proxies = vec!["127.0.0.1/32".to_string()];
     args.user_header = Some("X-User".to_string());
     args.require_auth = true;
@@ -38,9 +40,26 @@ fn serve_args_apply_overrides() {
     );
     assert_eq!(config.bind_port, 1234);
     assert!(!config.open_browser);
+    assert_eq!(
+        config.log_file,
+        Some(torrus::config::home_dir().join("torrus.log"))
+    );
+    assert_eq!(
+        config.ldap_config,
+        Some(torrus::config::home_dir().join("ldap.yaml"))
+    );
     assert_eq!(config.trusted_auth_proxies, ["127.0.0.1/32"]);
     assert_eq!(config.auth_user_header, "X-User");
     assert!(config.require_auth);
+
+    let mut local_args = self::args();
+    local_args.host = Some("localhost".to_string());
+    apply_serve_args(&mut config, local_args).unwrap();
+    assert!(config.bind_host.is_loopback());
+
+    let mut bad_args = self::args();
+    bad_args.host = Some("invalid host name".to_string());
+    assert!(apply_serve_args(&mut config, bad_args).is_err());
 }
 
 #[cfg(not(feature = "ldap"))]

@@ -814,6 +814,7 @@ async fn shell_fallback_and_security_headers_are_covered() {
         .unwrap();
     assert!(csp.contains("style-src-attr 'unsafe-inline'"), "{csp}");
     assert_eq!(response.headers()[header::X_FRAME_OPTIONS], "DENY");
+    assert_eq!(response.headers()["permissions-policy"], PERMISSIONS_POLICY);
     assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
     let response = app
         .oneshot(
@@ -2211,6 +2212,37 @@ fn audit_helpers_ignore_missing_audit_and_sessions() {
     let state = state.with_audit(audit);
     super::audit_input(&state, &key, b"ls", false);
     super::audit_sftp(&state, "s", "t", "download", "/x", 1, "");
+
+    // Sessions without an LDAP owner do not write empty-owner audit rows.
+    state.sessions.seed_info(SessionInfo {
+        session_id: "s".to_string(),
+        tab_id: "t".to_string(),
+        stream_id: "stream".to_string(),
+        generation: 1,
+        host: "db01".to_string(),
+        port: 22,
+        username: "tester".to_string(),
+        owner_ldap_username: String::new(),
+        created_at: 1,
+        last_activity: 1,
+        rows: 24,
+        cols: 80,
+        attached: 0,
+        closed: false,
+        idle_seconds: 0,
+        capture: false,
+    });
+    super::audit_input(&state, &key, b"ls\r", false);
+    super::audit_sftp(&state, "s", "t", "download", "/x", 1, "");
+    assert!(
+        state
+            .audit
+            .as_ref()
+            .unwrap()
+            .activity(&crate::audit::AuditFilter::default())
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[cfg(feature = "ldap")]

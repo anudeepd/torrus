@@ -250,4 +250,24 @@ fn environment_parses_host_port_and_host_key_policy() {
             assert!(!cfg.strict_host_keys);
         },
     );
+    with_env(
+        &[
+            ("TORRUS_HOST", Some("localhost")),
+            ("TORRUS_LDAP_CONFIG", Some("~/ldap.yaml")),
+            ("TORRUS_LOG_FILE", Some("~/torrus.log")),
+            ("TORRUS_SSH_KNOWN_HOSTS", Some("~/kh")),
+            ("TORRUS_SESSIONS_FILE", Some("~/sess.json")),
+            ("TORRUS_SSH_CONFIG", Some("~/ssh_cfg")),
+        ],
+        || {
+            let cfg = Config::from_env();
+            assert!(cfg.bind_host.is_loopback());
+            assert_eq!(cfg.ldap_config, Some(home_dir().join("ldap.yaml")));
+            assert_eq!(cfg.log_file, Some(home_dir().join("torrus.log")));
+            assert_eq!(cfg.known_hosts, home_dir().join("kh"));
+            assert_eq!(cfg.sessions_file, home_dir().join("sess.json"));
+            assert_eq!(cfg.ssh_config, home_dir().join("ssh_cfg"));
+            assert!(resolve_bind_host("   ").is_none());
+        },
+    );
 }

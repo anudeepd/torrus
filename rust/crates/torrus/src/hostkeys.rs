@@ -133,7 +133,18 @@ impl HostKeyStore {
         let mut entries = Vec::new();
         for path in paths {
             match tokio::fs::read_to_string(&path).await {
-                Ok(text) => entries.extend(parse_known_hosts(&text)),
+                Ok(text) => {
+                    let text = if path == self.path
+                        && let Some(repaired) = normalize_known_hosts_padding(&text)
+                    {
+                        let _guard = self.write_lock.lock().await;
+                        let _ = self.rewrite_repaired(&repaired).await;
+                        repaired
+                    } else {
+                        text
+                    };
+                    entries.extend(parse_known_hosts(&text));
+                }
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                 Err(err) => {
                     // A malformed or unreadable store must not abort a connect.
@@ -142,6 +153,29 @@ impl HostKeyStore {
             }
         }
         Ok(entries)
+    }
+
+    async fn rewrite_repaired(&self, text: &str) -> anyhow::Result<()> {
+        let name = self
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy())
+            .unwrap_or_default();
+        let temp = self
+            .path
+            .with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+        let mut file = tokio::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&temp)
+            .await?;
+        file.write_all(text.as_bytes()).await?;
+        file.sync_all().await.ok();
+        drop(file);
+        set_mode(&temp, 0o600).await;
+        tokio::fs::rename(&temp, &self.path).await?;
+        Ok(())
     }
 
     async fn record(
@@ -201,6 +235,46 @@ fn public_key_of(key: &PublicKeyOrCertificate) -> PublicKey {
 
 fn blobs_match(left: &str, right: &str) -> bool {
     left.trim_end_matches('=') == right.trim_end_matches('=')
+}
+
+fn normalize_known_hosts_padding(text: &str) -> Option<String> {
+    let mut changed = false;
+    let mut out = String::with_capacity(text.len() + 16);
+    for line in text.split_inclusive('\n') {
+        let (body, ending) = match line.strip_suffix('\n') {
+            Some(stripped) => (stripped, "\n"),
+            None => (line, ""),
+        };
+        let trimmed = body.trim();
+        if !trimmed.is_empty() && !trimmed.starts_with('#') {
+            let parts: Vec<&str> = trimmed.split_whitespace().collect();
+            let blob_idx = if parts.first().is_some_and(|first| first.starts_with('@')) {
+                3
+            } else {
+                2
+            };
+            if let Some(&blob) = parts.get(blob_idx) {
+                let padded = pad_base64(blob);
+                if padded != blob
+                    && base64::engine::general_purpose::STANDARD
+                        .decode(&padded)
+                        .is_ok()
+                {
+                    changed = true;
+                    let prefix = parts[..blob_idx].join(" ");
+                    let suffix = parts[blob_idx + 1..].join(" ");
+                    if suffix.is_empty() {
+                        out.push_str(&format!("{prefix} {padded}{ending}"));
+                    } else {
+                        out.push_str(&format!("{prefix} {padded} {suffix}{ending}"));
+                    }
+                    continue;
+                }
+            }
+        }
+        out.push_str(line);
+    }
+    changed.then_some(out)
 }
 
 fn pad_base64(blob: &str) -> String {

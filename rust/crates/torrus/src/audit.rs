@@ -539,18 +539,18 @@ fn ensure_columns(
 
 fn default_path() -> PathBuf {
     if let Some(path) = std::env::var_os("TORRUS_AUDIT_DB") {
-        return PathBuf::from(path);
+        return crate::config::expand_home(PathBuf::from(path));
     }
     crate::config::data_dir().join("torrus").join("audit.db")
 }
 
 fn now() -> String {
-    Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
+    Utc::now().to_rfc3339_opts(SecondsFormat::Micros, false)
 }
 
 fn cutoff(days: u64) -> String {
     let seconds = (days as i64).saturating_mul(86_400);
-    (Utc::now() - chrono::Duration::seconds(seconds)).to_rfc3339_opts(SecondsFormat::Millis, true)
+    (Utc::now() - chrono::Duration::seconds(seconds)).to_rfc3339_opts(SecondsFormat::Micros, false)
 }
 
 fn like(value: &str) -> String {

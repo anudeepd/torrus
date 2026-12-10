@@ -1,4 +1,3 @@
-use std::net::IpAddr;
 use std::path::PathBuf;
 
 use anyhow::Context as _;
@@ -7,7 +6,7 @@ use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
 
-use torrus::config::Config;
+use torrus::config::{Config, expand_home, resolve_bind_host};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -68,7 +67,7 @@ struct AuditPurgeArgs {
 struct ServeArgs {
     /// Bind host. [default: 127.0.0.1]
     #[arg(long)]
-    host: Option<IpAddr>,
+    host: Option<String>,
     /// Bind port. [default: 8080]
     #[arg(long)]
     port: Option<u16>,
@@ -155,15 +154,21 @@ fn run_audit(_args: AuditCommandArgs, _out: &mut impl std::io::Write) -> anyhow:
 }
 
 fn apply_serve_args(config: &mut Config, args: ServeArgs) -> anyhow::Result<()> {
+    let host = match args.host.as_deref() {
+        Some(raw) => Some(
+            resolve_bind_host(raw).with_context(|| format!("could not resolve --host {raw:?}"))?,
+        ),
+        None => None,
+    };
     config.apply_cli(
-        args.host,
+        host,
         args.port,
         args.no_browser,
         args.ssl_keyfile,
         args.ssl_certfile,
-        args.log_file,
+        args.log_file.map(expand_home),
     );
-    config.ldap_config = args.ldap_config;
+    config.ldap_config = args.ldap_config.map(expand_home);
     if !args.trusted_auth_proxies.is_empty() {
         config.trusted_auth_proxies = args.trusted_auth_proxies;
     }

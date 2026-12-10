@@ -345,15 +345,28 @@ async fn accepts_legacy_unpadded_entries_and_formats_fingerprint() {
         base64::engine::general_purpose::STANDARD_NO_PAD.encode(pubkey.to_bytes().unwrap());
     std::fs::write(
         &path,
-        format!("legacy.test {} {unpadded}\n", pubkey.algorithm().as_str()),
+        format!(
+            "# comment\n\nshort line\nlegacy.test {} {unpadded} # comment\n@revoked rev.test {} {unpadded}",
+            pubkey.algorithm().as_str(),
+            pubkey.algorithm().as_str()
+        ),
     )
     .unwrap();
 
-    let store = HostKeyStore::new(path, false);
+    let store = HostKeyStore::new(path.clone(), false);
     assert_eq!(
         store.verify("legacy.test", 22, &p256).await.unwrap(),
         VerifyOutcome::Accepted
     );
+    let repaired = std::fs::read_to_string(&path).unwrap();
+    let legacy_line = repaired
+        .lines()
+        .find(|line| line.starts_with("legacy.test "))
+        .unwrap();
+    let blob = legacy_line.split_whitespace().nth(2).unwrap();
+    assert!(blob.ends_with('='), "{legacy_line}");
+    assert!(repaired.contains("@revoked rev.test "));
+    assert!(repaired.contains("# comment"));
     let outcome = store.verify("legacy.test", 22, &other_p256).await.unwrap();
     match outcome {
         VerifyOutcome::Mismatch { expected, .. } => {

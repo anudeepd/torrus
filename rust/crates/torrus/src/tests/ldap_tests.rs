@@ -180,6 +180,9 @@ async fn api_v1_allows_bearer_auth_and_metrics_require_ldap_session() {
             auth,
             ldapgate::middleware,
         ))
+        .layer(axum::middleware::from_fn(
+            crate::web::normalize_permissions_policy,
+        ))
         .merge(crate::web::api_router(state));
     let app = crate::web::finish_router(app);
 
@@ -275,6 +278,9 @@ async fn ldap_router_preserves_shell_csp_nonce_wasm_and_branded_login() {
             auth,
             ldapgate::middleware,
         ))
+        .layer(axum::middleware::from_fn(
+            crate::web::normalize_permissions_policy,
+        ))
         .merge(crate::web::api_router(state));
     let app = crate::web::finish_router(app);
 
@@ -290,6 +296,10 @@ async fn ldap_router_preserves_shell_csp_nonce_wasm_and_branded_login() {
         .await
         .unwrap();
     assert_eq!(login.status(), StatusCode::OK);
+    assert_eq!(
+        login.headers()["permissions-policy"],
+        crate::web::PERMISSIONS_POLICY
+    );
     let login_html = String::from_utf8(
         to_bytes(login.into_body(), usize::MAX)
             .await
@@ -313,6 +323,10 @@ async fn ldap_router_preserves_shell_csp_nonce_wasm_and_branded_login() {
         .await
         .unwrap();
     assert_eq!(shell.status(), StatusCode::OK);
+    assert_eq!(
+        shell.headers()["permissions-policy"],
+        crate::web::PERMISSIONS_POLICY
+    );
     let csp = shell
         .headers()
         .get(header::CONTENT_SECURITY_POLICY)

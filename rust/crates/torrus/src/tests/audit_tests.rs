@@ -290,6 +290,11 @@ fn default_path_uses_the_environment_override() {
         default_path(),
         crate::config::data_dir().join("torrus").join("audit.db")
     );
+    unsafe { std::env::set_var("TORRUS_AUDIT_DB", "~/override.db") };
+    assert_eq!(
+        default_path(),
+        crate::config::home_dir().join("override.db")
+    );
     unsafe { std::env::set_var("TORRUS_AUDIT_DB", &path) };
     assert_eq!(default_path(), path);
     let _audit = AuditStore::open(None).unwrap();
@@ -308,7 +313,9 @@ fn opening_a_directory_fails() {
 
 #[test]
 fn cutoff_sensitive_commands_and_display_are_stable() {
+    assert!(now().ends_with("+00:00"));
     assert!(!cutoff(u64::MAX).is_empty());
+    assert!(cutoff(7).ends_with("+00:00"));
     assert!(is_sensitive_command("mysql -p secret"));
     assert!(is_sensitive_command("mysql --password=secret"));
     assert!(is_sensitive_command("api-key=secret"));

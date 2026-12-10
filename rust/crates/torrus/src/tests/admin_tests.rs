@@ -124,6 +124,40 @@ fn disabled_users_survive_a_restart() {
     assert!(reloaded.disabled_users().contains("bob"));
     assert!(reloaded.is_admin("alice"));
     assert_eq!(reloaded.admin_usernames(), ["alice"]);
+
+    // If a user is re-enabled externally (e.g. by python-final), startup reconciles the sidecar.
+    std::fs::write(
+        &path,
+        YAML.replace("allowed_users: [alice]", "allowed_users: [alice, bob]"),
+    )
+    .unwrap();
+    let ldap = ldapgate::Config::from_path(&path).unwrap();
+    let auth = ldapgate::AuthState::from_config(ldap).unwrap();
+    let reconciled = AdminState::new(&config, Some(auth));
+    assert!(!reconciled.is_user_revoked("bob"));
+    let sidecar: Vec<String> = serde_json::from_slice(
+        &std::fs::read(path.with_file_name("ldapgate.yaml.disabled.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(sidecar.is_empty());
+
+    // Missing or group_dn-only policy files leave disabled entries untouched.
+    let mut keep = HashSet::from(["carol".to_string()]);
+    let sidecar_path = path.with_file_name("keep.disabled.json");
+    reconcile_disabled(
+        &path.with_file_name("missing.yaml"),
+        &mut keep,
+        &sidecar_path,
+    );
+    assert!(keep.contains("carol"));
+    let group_only = path.with_file_name("group-only.yaml");
+    std::fs::write(
+        &group_only,
+        YAML.replace("allowed_users: [alice]", "group_dn: cn=ops"),
+    )
+    .unwrap();
+    reconcile_disabled(&group_only, &mut keep, &sidecar_path);
+    assert!(keep.contains("carol"));
 }
 
 #[test]
