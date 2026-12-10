@@ -417,11 +417,19 @@ fn opens_legacy_python_audit_db_and_reads_raw_input() {
             [],
         )
         .unwrap();
+        db.execute(
+            "INSERT INTO terminal_input_events
+             (occurred_at, ldap_username, session_id, tab_id, ssh_host, ssh_port, ssh_username, input_data, event_kind)
+             VALUES ('2026-01-01T00:03:00Z', 'alice', 's1', 't1', 'db01', 22, 'tester', 42, 'command')",
+            [],
+        )
+        .unwrap();
     }
 
     let items = all(&audit);
-    assert_eq!(items.len(), 3);
+    assert_eq!(items.len(), 4);
     assert!(items.iter().any(|item| item["input"] == "uptime"));
+    assert!(items.iter().any(|item| item["input"] == ""));
     assert!(
         items
             .iter()

@@ -346,7 +346,7 @@ async fn accepts_legacy_unpadded_entries_and_formats_fingerprint() {
     std::fs::write(
         &path,
         format!(
-            "# comment\n\nshort line\nlegacy.test {} {unpadded} # comment\n@revoked rev.test {} {unpadded}",
+            "# comment\n\nshort line\nbad.test ssh-ed25519 !!!\nlegacy.test {} {unpadded} # comment\n@revoked rev.test {} {unpadded}",
             pubkey.algorithm().as_str(),
             pubkey.algorithm().as_str()
         ),
@@ -366,6 +366,7 @@ async fn accepts_legacy_unpadded_entries_and_formats_fingerprint() {
     let blob = legacy_line.split_whitespace().nth(2).unwrap();
     assert!(blob.ends_with('='), "{legacy_line}");
     assert!(repaired.contains("@revoked rev.test "));
+    assert!(repaired.contains("bad.test ssh-ed25519 !!!"));
     assert!(repaired.contains("# comment"));
     let outcome = store.verify("legacy.test", 22, &other_p256).await.unwrap();
     match outcome {

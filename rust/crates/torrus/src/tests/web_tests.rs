@@ -2243,6 +2243,44 @@ fn audit_helpers_ignore_missing_audit_and_sessions() {
             .unwrap()
             .is_empty()
     );
+
+    // Owned sessions record SFTP events when audit logging is enabled.
+    state.sessions.seed_info(SessionInfo {
+        session_id: "s2".to_string(),
+        tab_id: "t2".to_string(),
+        stream_id: "stream2".to_string(),
+        generation: 1,
+        host: "db01".to_string(),
+        port: 22,
+        username: "tester".to_string(),
+        owner_ldap_username: "alice".to_string(),
+        created_at: 1,
+        last_activity: 1,
+        rows: 24,
+        cols: 80,
+        attached: 0,
+        closed: false,
+        idle_seconds: 0,
+        capture: false,
+    });
+    super::audit_sftp(&state, "s2", "t2", "download", "/x", 1, "");
+    super::audit_input(&state, &SessionKey::new("s2", "t2"), b"pwd\r", false);
+    let recorded = state
+        .audit
+        .as_ref()
+        .unwrap()
+        .activity(&crate::audit::AuditFilter {
+            limit: 10,
+            ..crate::audit::AuditFilter::default()
+        })
+        .unwrap();
+    assert_eq!(recorded.len(), 2);
+    assert!(recorded.iter().any(|item| item["kind"] == "sftp_download"));
+    assert!(recorded.iter().any(|item| item["kind"] == "command"));
+    assert!(recorded.iter().any(|item| item["input"] == "download /x"));
+    assert!(recorded.iter().any(|item| item["input"] == "pwd"));
+    assert_eq!(recorded[0]["ldap_username"], "alice");
+    assert_eq!(recorded[1]["ldap_username"], "alice");
 }
 
 #[cfg(feature = "ldap")]

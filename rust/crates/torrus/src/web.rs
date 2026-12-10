@@ -1241,15 +1241,15 @@ fn audit_sftp(
         return;
     };
     let key = SessionKey::new(session_id, source_tab_id);
-    let Some(session) = state.sessions.get(&key) else {
+    let Some(session) = state.sessions.audit_meta(&key) else {
         return;
     };
-    if session.owner.is_empty() {
+    if session.owner_ldap_username.is_empty() {
         return;
     }
     audit.record_sftp(
         crate::audit::TerminalMeta {
-            owner: &session.owner,
+            owner: &session.owner_ldap_username,
             session_id,
             tab_id: source_tab_id,
             host: &session.host,
@@ -1863,15 +1863,15 @@ fn audit_input(state: &AppState, key: &SessionKey, bytes: &[u8], sensitive: bool
     let Some(audit) = &state.audit else {
         return;
     };
-    let Some(session) = state.sessions.get(key) else {
+    let Some(session) = state.sessions.audit_meta(key) else {
         return;
     };
-    if session.owner.is_empty() {
+    if session.owner_ldap_username.is_empty() {
         return;
     }
     audit.observe_input(
         crate::audit::TerminalMeta {
-            owner: &session.owner,
+            owner: &session.owner_ldap_username,
             session_id: &key.session_id,
             tab_id: &key.tab_id,
             host: &session.host,

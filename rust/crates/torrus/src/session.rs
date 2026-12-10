@@ -752,6 +752,23 @@ impl SessionManager {
         self.sessions.get(key).map(|entry| entry.clone())
     }
 
+    #[cfg(feature = "ldap")]
+    pub fn audit_meta(&self, key: &SessionKey) -> Option<SessionInfo> {
+        if let Some(session) = self.get(key) {
+            return Some(session.info());
+        }
+        #[cfg(test)]
+        {
+            let test_infos = self.test_infos.lock().unwrap();
+            for info in test_infos.iter() {
+                if (&info.session_id, &info.tab_id) == (&key.session_id, &key.tab_id) {
+                    return Some(info.clone());
+                }
+            }
+        }
+        None
+    }
+
     pub fn sid_session_count(&self, sid: &str) -> usize {
         self.sid_map.get(sid).map(|set| set.len()).unwrap_or(0)
     }
