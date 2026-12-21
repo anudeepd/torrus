@@ -374,8 +374,11 @@ fn render_login_page_renders_theme_and_escapes_fields() {
     assert!(!plain.contains("Internal Apps"));
     assert!(plain.contains("torrus:login:username"));
     assert!(plain.contains("const hasError = false;"));
+    assert!(plain.contains("const errorCode = '';"));
+    assert!(plain.contains("history.replaceState(null, '', location.pathname"));
+    assert!(!plain.contains("__ERROR_CODE__"));
     assert!(plain.contains("autofocus"));
-    assert!(!plain.contains("name=\"redirect\""));
+    assert!(!plain.contains("<input type=\"hidden\" name=\"redirect\""));
     assert!(!plain.contains("class=\"error\" id=\"login-error\""));
 
     let with_error = render_login_page(&ldapgate::LoginRender {
@@ -393,5 +396,55 @@ fn render_login_page_renders_theme_and_escapes_fields() {
         with_error.contains("name=\"redirect\" value=\"/admin?x=&quot;1&quot;&amp;y=&#39;2&#39;\"")
     );
     assert!(with_error.contains("const hasError = true;"));
+    assert!(with_error.contains("const errorCode = '';"));
     assert!(with_error.contains("aria-describedby=\"login-error\""));
+}
+
+#[test]
+fn render_login_page_maps_failures_to_reloadable_query_codes() {
+    let render = |error: Option<&str>| {
+        render_login_page(&ldapgate::LoginRender {
+            app_name: "Torrus",
+            action: "/_auth/login",
+            csrf: "csrf",
+            redirect: "/",
+            error,
+            nonce: "nonce",
+        })
+    };
+    for (message, code) in [
+        ("Invalid username or password.", "invalid"),
+        ("Invalid username or password", "invalid"),
+        ("Enter a username and password.", "required"),
+        ("Username and password required.", "required"),
+        ("Too many attempts. Try again later.", "locked"),
+        (
+            "Too many failed attempts. Please try again later.",
+            "locked",
+        ),
+        ("Invalid form submission", ""),
+        ("Something else", ""),
+    ] {
+        assert!(
+            render(Some(message)).contains(&format!("const errorCode = '{code}';")),
+            "{message}"
+        );
+    }
+    assert!(render(None).contains("const errorCode = '';"));
+}
+
+#[test]
+fn render_login_page_replaces_internal_csrf_error_with_retry_message() {
+    let page = render_login_page(&ldapgate::LoginRender {
+        app_name: "Torrus",
+        action: "/_auth/login",
+        csrf: "csrf",
+        redirect: "/",
+        error: Some("Invalid form submission"),
+        nonce: "nonce",
+    });
+    assert!(page.contains("Your sign-in page expired. Please try again."));
+    assert!(!page.contains("Invalid form submission"));
+    assert!(page.contains("const hasError = true;"));
+    assert!(page.contains("const errorCode = '';"));
 }
