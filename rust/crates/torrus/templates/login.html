@@ -418,6 +418,7 @@ __ERROR_BLOCK__
     const password = document.getElementById('password');
     const passwordToggle = document.getElementById('password-toggle');
     const storageKey = 'torrus:login:username';
+    const csrfRefreshTimeoutMs = 5000;
     const hasError = __HAS_ERROR__;
     const errorCode = '__ERROR_CODE__';
     let loginSubmitting = false;
@@ -502,23 +503,34 @@ __ERROR_BLOCK__
     // then submit the form. On failure, submit with the current token and let the
     // server reply normally.
     async function refreshCsrfToken() {
-      const response = await fetch(loginForm.action, {
-        credentials: 'same-origin',
-        headers: { Accept: 'text/html' },
-        cache: 'no-store',
-      });
-      if (!response.ok) return;
-      // Parse only the token input. A full-page DOMParser parse makes Chromium
-      // report a CSP violation for the fetched page's inline style block.
-      const field = (await response.text()).match(
-        /<input\b[^>]*\bname=["']csrf_token["'][^>]*>/i
-      );
-      const current = loginForm.querySelector('input[name="csrf_token"]');
-      if (!field || !current) return;
-      const template = document.createElement('template');
-      template.innerHTML = field[0];
-      const fresh = template.content.querySelector('input[name="csrf_token"]');
-      if (fresh && fresh.value) current.value = fresh.value;
+      // A stalled refresh must not keep the form disabled. On timeout, the
+      // rejection falls through to submitForm with the current token.
+      const controller = new AbortController();
+      const deadline = setTimeout(function() {
+        controller.abort();
+      }, csrfRefreshTimeoutMs);
+      try {
+        const response = await fetch(loginForm.action, {
+          credentials: 'same-origin',
+          headers: { Accept: 'text/html' },
+          cache: 'no-store',
+          signal: controller.signal,
+        });
+        if (!response.ok) return;
+        // Parse only the token input. A full-page DOMParser parse makes Chromium
+        // report a CSP violation for the fetched page's inline style block.
+        const field = (await response.text()).match(
+          /<input\b[^>]*\bname=["']csrf_token["'][^>]*>/i
+        );
+        const current = loginForm.querySelector('input[name="csrf_token"]');
+        if (!field || !current) return;
+        const template = document.createElement('template');
+        template.innerHTML = field[0];
+        const fresh = template.content.querySelector('input[name="csrf_token"]');
+        if (fresh && fresh.value) current.value = fresh.value;
+      } finally {
+        clearTimeout(deadline);
+      }
     }
 
     loginForm.addEventListener('submit', function(event) {
