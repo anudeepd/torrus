@@ -66,28 +66,11 @@ fn escape_html(value: &str) -> String {
     escaped
 }
 
-fn login_error_code(message: &str) -> &'static str {
-    match message {
-        "Invalid username or password." | "Invalid username or password" => "invalid",
-        "Enter a username and password." | "Username and password required." => "required",
-        "Too many attempts. Try again later."
-        | "Too many failed attempts. Please try again later." => "locked",
-        _ => "",
-    }
-}
-
-fn login_error_display(message: &str) -> &str {
-    match message {
-        "Invalid form submission" => "Your sign-in page expired. Please try again.",
-        other => other,
-    }
-}
-
 pub fn render_login_page(context: &ldapgate::LoginRender<'_>) -> String {
     let error_block = match context.error {
         Some(message) => format!(
             "{ERROR_BLOCK_PREFIX}{}{ERROR_BLOCK_SUFFIX}",
-            escape_html(login_error_display(message))
+            escape_html(message)
         ),
         None => String::new(),
     };
@@ -113,10 +96,7 @@ pub fn render_login_page(context: &ldapgate::LoginRender<'_>) -> String {
         .replace("__ERROR_BLOCK__", &error_block)
         .replace("__LOGIN_PATH__", &escape_html(context.action))
         .replace("__REDIRECT_INPUT__", &redirect_input)
-        .replace(
-            "__ERROR_CODE__",
-            login_error_code(context.error.unwrap_or("")),
-        )
+        .replace("__LOGIN_SCRIPT__", &ldapgate::login_script(context.nonce))
         .replace("__CSRF_TOKEN__", &escape_html(context.csrf))
         .replace("__USERNAME_ATTRS__", username_attrs)
         .replace("__PASSWORD_ATTRS__", password_attrs)
