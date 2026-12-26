@@ -374,8 +374,11 @@ fn render_login_page_renders_theme_and_escapes_fields() {
     assert!(!plain.contains("Internal Apps"));
     assert!(plain.contains("torrus:login:username"));
     assert!(plain.contains("const hasError = false;"));
+    assert!(plain.contains("refreshCsrfToken()"));
+    assert!(!plain.contains("__LOGIN_SCRIPT__"));
+    assert!(!plain.contains("history.replaceState"));
     assert!(plain.contains("autofocus"));
-    assert!(!plain.contains("name=\"redirect\""));
+    assert!(!plain.contains("<input type=\"hidden\" name=\"redirect\""));
     assert!(!plain.contains("class=\"error\" id=\"login-error\""));
 
     let with_error = render_login_page(&ldapgate::LoginRender {
@@ -394,4 +397,19 @@ fn render_login_page_renders_theme_and_escapes_fields() {
     );
     assert!(with_error.contains("const hasError = true;"));
     assert!(with_error.contains("aria-describedby=\"login-error\""));
+}
+
+#[test]
+fn render_login_page_embeds_the_shared_submit_script() {
+    let page = render_login_page(&ldapgate::LoginRender {
+        app_name: "Torrus",
+        action: "/_auth/login",
+        csrf: "csrf",
+        redirect: "/",
+        error: None,
+        nonce: "nonce",
+    });
+    assert!(page.contains("const csrfRefreshTimeoutMs = 5000;"));
+    assert!(!page.contains("__LOGIN_SCRIPT__"));
+    assert!(!page.contains("history.replaceState"));
 }
