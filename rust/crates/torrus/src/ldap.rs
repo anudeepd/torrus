@@ -96,6 +96,7 @@ pub fn render_login_page(context: &ldapgate::LoginRender<'_>) -> String {
         .replace("__ERROR_BLOCK__", &error_block)
         .replace("__LOGIN_PATH__", &escape_html(context.action))
         .replace("__REDIRECT_INPUT__", &redirect_input)
+        .replace("__LOGIN_SCRIPT__", &ldapgate::login_script(context.nonce))
         .replace("__CSRF_TOKEN__", &escape_html(context.csrf))
         .replace("__USERNAME_ATTRS__", username_attrs)
         .replace("__PASSWORD_ATTRS__", password_attrs)
